@@ -1,7 +1,9 @@
 """私信与吧群消息气泡"""
 import html
+import os
+import re
 
-from PyQt5.QtCore import QRect, Qt, pyqtSignal, QEvent
+from PyQt5.QtCore import QRect, Qt, pyqtSignal, QEvent, QUrl
 from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import (
     QFrame,
@@ -14,7 +16,8 @@ from PyQt5.QtWidgets import (
 )
 
 from publics import account_mgr, profile_mgr, qt_image
-from publics.baidu_features.chats.structs.models import ChatroomMessageType
+from publics.baidu_features.chats.structs.models import ChatroomMessageType, ChatroomMessageFromType, ChatMessage, \
+    ChatSessionType
 from publics.base_ui_elements import base_ui
 from publics.funcs import (
     large_num_to_string,
@@ -35,8 +38,9 @@ class ChatMessageWidget(base_ui.InsideWidgetBaseQWidget, message_item.Ui_Form):
     """
 
     contentSizeChanged = pyqtSignal()
+    _emoticon_pattern = re.compile(r'#\([^()\r\n]+\)')
 
-    def __init__(self, message, show_sender=False):
+    def __init__(self, message: ChatMessage, show_sender=False):
         super().__init__()
         self.setupUi(self)
 
@@ -94,6 +98,18 @@ class ChatMessageWidget(base_ui.InsideWidgetBaseQWidget, message_item.Ui_Form):
 
         self._image_requested = True
 
+    def update_read_status(self, is_read):
+        self.message.is_read = bool(is_read)
+        if (
+                self.message.session_type == ChatSessionType.PRIVATE
+                and self.message.direction == 'out'
+        ):
+            prefix = '对方已读 | ' if self.message.is_read else ''
+            self.label_3.setText(
+                f'{prefix}{timestamp_to_string(self.message.timestamp)}'
+            )
+            self.contentSizeChanged.emit()
+
     def init_message_elements(self):
         # 昵称显示
         self.label_4.setTextFormat(Qt.PlainText)
@@ -109,8 +125,23 @@ class ChatMessageWidget(base_ui.InsideWidgetBaseQWidget, message_item.Ui_Form):
             | Qt.AlignVCenter
         )
 
-        # 消息时间
-        message_time_text = f'{timestamp_to_string(self.message.timestamp)}'
+        # 消息注释字符，包括时间等
+        extra_texts_prefix = []
+        extra_texts_suffix = []
+        if (self.message.session_type == ChatSessionType.PRIVATE
+                and self.message.is_read
+                and self.message.direction == 'out'):
+            extra_texts_prefix.append('对方已读')
+        if (self.message.session_type == ChatSessionType.CHATROOM and
+                self.message.origin_msg.from_client != ChatroomMessageFromType.Unknown):
+            client_name_index = {ChatroomMessageFromType.Ios: "iOS",
+                                 ChatroomMessageFromType.Android: "Android",
+                                 ChatroomMessageFromType.Unknown: "未知"}
+            extra_texts_suffix.append(f'来自 {client_name_index[self.message.origin_msg.from_client]} 客户端')
+
+        message_time_text = (f'{(" | ".join(extra_texts_prefix) + " | ") if extra_texts_prefix else ""}'
+                             f'{timestamp_to_string(self.message.timestamp)}'
+                             f'{(" | " + " | ".join(extra_texts_suffix)) if extra_texts_suffix else ""}')
         self.label_3.setText(message_time_text)
         self.label_3.setAlignment(
             Qt.AlignCenter
@@ -184,33 +215,52 @@ class ChatMessageWidget(base_ui.InsideWidgetBaseQWidget, message_item.Ui_Form):
         # 内容布局管理器
         self.content_container = QWidget(self.messageContentWidget)
         content_layout = QVBoxLayout(self.content_container)
+
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(7)
-        content_layout.addWidget(self.reply_label)
+
+        bubble_alignment = (
+            Qt.AlignRight
+            if self.message.direction == 'out'
+            else Qt.AlignLeft
+        )
+        content_layout.addWidget(self.reply_label, alignment=Qt.AlignLeft)
+        content_layout.addWidget(self.bubble, alignment=bubble_alignment)
+
         if self.thread_share_container is not None:
             content_layout.addWidget(self.thread_share_container)
         if self.image_label is not None:
             content_layout.addWidget(self.image_label)
-        content_layout.addWidget(self.bubble)
 
         # 消息内容布局
+        self.messageContentWidget.setLayoutDirection(Qt.LeftToRight)
         self.message_layout = QHBoxLayout(self.messageContentWidget)
+        self.message_layout.setDirection(QHBoxLayout.LeftToRight)
         self.message_layout.setSpacing(7)
         self.message_layout.setContentsMargins(0, 0, 0, 0)
         if self.message.is_system:
             self.message_layout.addStretch(1)
-            self.message_layout.addWidget(self.content_container)
+            self.message_layout.addWidget(
+                self.content_container,
+                alignment=Qt.AlignVCenter,
+            )
             self.message_layout.addStretch(1)
             self.label.hide()
             self.label_2.hide()
             avatar_label = None
         elif self.message.direction == 'out':
             self.message_layout.addStretch(1)
-            self.message_layout.addWidget(self.content_container)
+            self.message_layout.addWidget(
+                self.content_container,
+                alignment=Qt.AlignRight | Qt.AlignVCenter,
+            )
             self.label.hide()
             avatar_label = self.label_2
         else:
-            self.message_layout.addWidget(self.content_container)
+            self.message_layout.addWidget(
+                self.content_container,
+                alignment=Qt.AlignLeft | Qt.AlignVCenter,
+            )
             self.message_layout.addStretch(1)
             self.label_2.hide()
             avatar_label = self.label
@@ -296,7 +346,9 @@ class ChatMessageWidget(base_ui.InsideWidgetBaseQWidget, message_item.Ui_Form):
             self.reply_label.show()
 
     def _set_bubble_text(self, message):
-        rich_text = html.escape(self._bubble_plain_text)
+        rich_text = html.escape(self._bubble_plain_text, quote=False)
+        rich_text = rich_text.replace('\n', '<br>')
+
         mentions = []
         for user in message.at_users or []:
             name = str(user.get('user_name') or '')
@@ -305,15 +357,47 @@ class ChatMessageWidget(base_ui.InsideWidgetBaseQWidget, message_item.Ui_Form):
             if token and target:
                 mentions.append((token, str(target)))
         mentions.sort(key=lambda item: len(item[0]), reverse=True)
+
         for token, target in mentions:
-            escaped_token = html.escape(token)
+            escaped_token = html.escape(token, quote=False)
             link = (
                 f'<a href="user://{html.escape(target)}" '
                 f'style="text-decoration:underline;">'
                 f'{escaped_token}</a>'
             )
             rich_text = rich_text.replace(escaped_token, link)
-        self.bubble.setText(rich_text)
+
+        self.bubble.setText(self._replace_emoticons(rich_text))
+
+    @classmethod
+    def _replace_emoticons(cls, text):
+        emoticons = profile_mgr.emoticons_list
+        size = (
+            17
+            if profile_mgr.local_config['thread_view_settings']['tb_emoticon_size'] == 0
+            else 30
+        )
+
+        def render(match):
+            token = match.group(0)
+            emoticon_id = emoticons.get(token)
+            if not emoticon_id:
+                return token
+
+            path = os.path.abspath(
+                os.path.join('ui', 'emoticons', f'{emoticon_id}.png')
+            )
+            if not os.path.isfile(path):
+                return token
+
+            image_url = QUrl.fromLocalFile(path).toString()
+            return (
+                f'<img src="{html.escape(image_url, quote=True)}" '
+                f'width="{size}" height="{size}" '
+                f'title="{html.escape(token, quote=True)}">'
+            )
+
+        return cls._emoticon_pattern.sub(render, text)
 
     def update_layout_width(self, list_width):
         """使用 QFontMetrics 重新计算文字和图片区域尺寸"""

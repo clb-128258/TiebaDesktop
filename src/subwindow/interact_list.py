@@ -61,6 +61,7 @@ class UserInteractionsList(base_ui.InsideWidgetBaseQWidget, reply_at_me_page.Ui_
         self.bduss = bduss
         self.stoken = stoken
         self.parent_window = parent
+        self.notice_syncer = parent.notice_syncer
         self.account_manager = account_mgr.GlobalAccountContainer.get_current_manager()
         self._store = None
         self._chatroom_sessions = []
@@ -84,7 +85,7 @@ class UserInteractionsList(base_ui.InsideWidgetBaseQWidget, reply_at_me_page.Ui_
             'QListWidget::item:hover{background-color:rgba(127,127,127,30);}'
             'QListWidget::item:selected{background-color:rgba(79,131,204,45);}'
         )
-        self.listWidget.verticalScrollBar().setSingleStep(25)
+        self.listWidget.verticalScrollBar().setSingleStep(15)
         self.listWidget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.listWidget.itemClicked.connect(self._on_session_clicked)
         self.listWidget.itemActivated.connect(self._on_session_clicked)
@@ -179,18 +180,6 @@ class UserInteractionsList(base_ui.InsideWidgetBaseQWidget, reply_at_me_page.Ui_
     def refresh_list(self):
         self.refresh_sessions(reload_detail=True)
         self._load_chatroom_subscriptions()
-
-    def total_unread_count(self):
-        interaction_count = sum(
-            session.unread_count
-            for session in self._build_interaction_sessions()
-        )
-        private_count = sum(
-            session.unread_count
-            for session in self._sessions
-            if session.is_private
-        )
-        return interaction_count + private_count
 
     def refresh_sessions(self, reload_detail=False):
         if self._store is None:
@@ -457,6 +446,7 @@ class UserInteractionsList(base_ui.InsideWidgetBaseQWidget, reply_at_me_page.Ui_
             self.stoken,
             parent=self.sessionDetailWidget,
             account=self.account_manager.current_account,
+            private_message_syncer=self.notice_syncer,
         )
         self.detail.hide()
         self.detail_layout.addWidget(self.detail)

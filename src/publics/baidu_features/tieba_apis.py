@@ -1017,23 +1017,24 @@ def get_chatroom_msgs(
     """
     获取吧群最近 60 条云端消息
     """
-    params = [
-        ('appid', message_protocol.CHAT_APPID),
-        ('mcast_id', int(chatroom_id)),
-        ('msgid_end', int(msgid_end)),
-        ('count', -abs(int(count))),
-        ('category', 4),
-        ('app_version', message_protocol.MESSAGE_CLIENT_VERSION),
-        ('sdk_version', message_protocol.CHAT_SDK_VERSION),
-        ('device_id', cuid_galaxy2),
-        ('timestamp', int(time.time())),
-    ]
-    payload = dict(message_protocol.sign_params(params, salt=b''))
+    params = {
+        'appid': message_protocol.CHAT_APPID,
+        'mcast_id': int(chatroom_id),
+        'msgid_end': int(msgid_end),
+        'count': -abs(int(count)),
+        'category': 4,
+        'app_version': message_protocol.MESSAGE_CLIENT_VERSION,
+        'sdk_version': message_protocol.CHAT_SDK_VERSION,
+        'device_id': cuid_galaxy2,
+        'timestamp': int(time.time()),
+    }
+    sign = request_mgr.generate_sign_key(params,'').lower()
+    params['sign'] = sign
 
     return request_mgr.run_post_api(
         '/rest/3.0/im/fetch_mcast_msg_client',
         payloads=None,
-        json_payload=payload,
+        json_payload=params,
         bduss=bduss,
         stoken=stoken,
         use_mobile_header=True,

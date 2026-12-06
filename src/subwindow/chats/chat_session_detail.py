@@ -48,9 +48,17 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
     _chatroomDetailLoaded = pyqtSignal(object, object)
     _chatroomMessagesLoaded = pyqtSignal(object, object)
     _chatroomOlderFinished = pyqtSignal(int, object)
-    _sendFinished = pyqtSignal(object, object)
+    _sendFinished = pyqtSignal(object, object, int)
 
-    def __init__(self, bduss='', stoken='', parent=None, independent=False, account=None):
+    def __init__(
+            self,
+            bduss='',
+            stoken='',
+            parent=None,
+            independent=False,
+            account=None,
+            private_message_syncer=None,
+    ):
         super().__init__()
         self.setupUi(self)
         if parent is not None:
@@ -59,6 +67,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         self.bduss = bduss
         self.stoken = stoken
         self.account = account or account_mgr.GlobalAccountContainer.get_current_account()
+        self.private_message_syncer = private_message_syncer
         self.independent = independent
         self.current_session = None
         self._store = None
@@ -67,6 +76,11 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         self._chatroom_loading_older = False
         self._chatroom_has_more = True
         self._chatroom_scroll_ready = False
+        self._private_messages = []
+        self._private_cursor = None
+        self._private_has_more = False
+        self._private_loading_older = False
+        self._private_scroll_ready = False
         self._interaction_entries = []
         self._interaction_category = ''
         self._interaction_page = 0
@@ -182,13 +196,17 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
 
     def set_account(self, bduss, stoken, uid):
         self.close_session()
+
         self._load_version += 1
         self.current_session = None
+
         current_account = account_mgr.GlobalAccountContainer.get_current_account()
         if current_account and current_account.uid == int(uid or 0):
             self.account = current_account
         self.bduss = bduss
         self.stoken = stoken
+
+        # 清理消息存储
         if self._store is not None:
             self._store.close()
         self._store = ChatStore(uid)
@@ -205,12 +223,16 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
             return
 
         self.close_session()
+
         self.current_session = session
+
         self._load_version += 1
         load_version = self._load_version
+
         self.clear_view()
 
         self.label_2.setText(session.title or '会话')
+        self.setWindowTitle(session.title or '聊天会话')
         self.label_3.setText(self._detail_text(session))
         self._set_header_avatar(session)
         self.frame.setVisible(session.session_type in (
@@ -234,7 +256,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         self._update_send_button()
 
     def clear_view(self):
-        cleanup_listWidget(self.listWidget)
+        self._clear_message_widgets()
         self.label_2.clear()
         self.label_3.clear()
         self.textEdit.clear()
@@ -259,6 +281,11 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         self._chatroom_loading_older = False
         self._chatroom_has_more = True
         self._chatroom_scroll_ready = False
+        self._private_messages = []
+        self._private_cursor = None
+        self._private_has_more = False
+        self._private_loading_older = False
+        self._private_scroll_ready = False
         self._interaction_entries = []
         self._interaction_loading = False
         self._interaction_scroll_ready = False
@@ -287,7 +314,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
 
     def _detail_text(self, session):
         if session.session_type == ChatSessionType.PRIVATE:
-            return '私信'
+            return '私信聊天'
         if session.session_type == ChatSessionType.CHATROOM:
             forum_name = session.extra.get('forum_name', '')
             return f'{forum_name}吧' if forum_name else ''
@@ -300,14 +327,17 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
 
     def _load_private_messages(self, session):
         self._ensure_store()
-        messages = self._store.get_messages(session.target_id)
+        messages, self._private_has_more, self._private_cursor = (
+            self._store.get_messages_page(session.target_id)
+        )
+        self._private_messages = messages
         if not messages:
             self._add_placeholder('暂无聊天记录')
         else:
             self._render_chat_messages(messages, show_sender=False)
-        account_mgr.GlobalAccountContainer.get_current_manager().mark_private_session_read(
-            session.target_id
-        )
+            QTimer.singleShot(200, self._enable_private_scroll)
+        if self.private_message_syncer is not None:
+            self.private_message_syncer.mark_private_session_read(session.target_id)
         self.sessionChanged.emit(session)
 
     def _ensure_store(self):
@@ -456,6 +486,20 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
             return
 
         if (
+                self.current_session is not None
+                and self.current_session.is_private
+        ):
+            if (
+                    self._private_scroll_ready
+                    and not self._private_loading_older
+                    and self._private_has_more
+                    and scrollbar.maximum() > scrollbar.minimum()
+                    and value <= scrollbar.minimum() + 2
+            ):
+                self._load_older_private_messages()
+            return
+
+        if (
                 not self._interaction_scroll_ready
                 or self._interaction_loading
                 or not self._interaction_has_more
@@ -466,6 +510,66 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
 
         if 0 < scrollbar.maximum() <= value:
             self._start_interaction_load(self._load_version, load_more=True)
+
+    def _enable_private_scroll(self):
+        if self.current_session is not None and self.current_session.is_private:
+            self._private_scroll_ready = True
+
+    def _load_older_private_messages(self):
+        if (
+                self.current_session is None
+                or not self.current_session.is_private
+                or self._private_loading_older
+                or not self._private_has_more
+                or self._private_cursor is None
+        ):
+            return
+
+        session_id = self.current_session.target_id
+        messages, has_more, cursor = self._store.get_messages_page(
+            session_id,
+            before=self._private_cursor,
+        )
+        self._private_has_more = has_more
+        self._private_cursor = cursor
+        if not messages:
+            self._private_has_more = False
+            return
+
+        self._private_loading_older = True
+        scrollbar = self.listWidget.verticalScrollBar()
+        old_value = scrollbar.value()
+        old_height = self.listWidget.verticalScrollBar().maximum()
+        self.listWidget.setUpdatesEnabled(False)
+        try:
+            for row, message in enumerate(messages):
+                item, widget = self._create_chat_message_item(
+                    message,
+                    show_sender=False,
+                )
+                self.listWidget.insertItem(row, item)
+                self.listWidget.setItemWidget(item, widget)
+                self._adjust_message_item_height(item)
+        finally:
+            self.listWidget.setUpdatesEnabled(True)
+            self._refresh_message_list_layout()
+        self._private_messages = messages + self._private_messages
+        QTimer.singleShot(
+            0,
+            lambda: self._restore_private_scroll(old_value, old_height),
+        )
+        QTimer.singleShot(180, self._finish_private_page_load)
+        QTimer.singleShot(0, self._load_visible_images)
+
+    def _restore_private_scroll(self, old_value, old_height):
+        if self.current_session is None or not self.current_session.is_private:
+            return
+        scrollbar = self.listWidget.verticalScrollBar()
+        added_height = max(0, scrollbar.maximum() - old_height)
+        scrollbar.setValue(min(old_value + added_height, scrollbar.maximum()))
+
+    def _finish_private_page_load(self):
+        self._private_loading_older = False
 
     def _load_older_chatroom_messages(self):
         if (
@@ -948,7 +1052,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         )
 
     def _render_chat_messages(self, messages, show_sender):
-        cleanup_listWidget(self.listWidget)
+        self._clear_message_widgets()
         self.listWidget.setUpdatesEnabled(False)
 
         for message in messages:
@@ -965,6 +1069,23 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         self.listWidget.scrollToBottom()
 
         QTimer.singleShot(10, self._load_visible_images)
+
+    def _clear_message_widgets(self):
+        scrollbar = self.listWidget.verticalScrollBar()
+        previous_blocked = scrollbar.blockSignals(True)
+        try:
+            while self.listWidget.count():
+                item = self.listWidget.item(0)
+                widget = self.listWidget.itemWidget(item)
+                if widget is not None:
+                    self.listWidget.removeItemWidget(item)
+                    widget.hide()
+                    widget.setParent(None)
+                    widget.deleteLater()
+                removed_item = self.listWidget.takeItem(0)
+                del removed_item
+        finally:
+            scrollbar.blockSignals(previous_blocked)
 
     def _refresh_message_list_layout(self):
         self.listWidget.doItemsLayout()
@@ -1145,10 +1266,14 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         self.pushButton_3.setEnabled(False)
         self.textEdit.setEnabled(False)
 
-        if self.current_session.is_private:
-            manager = account_mgr.GlobalAccountContainer.get_current_manager()
-            future = manager.send_private_message(self.current_session.target_id, text)
-        elif self.current_session.is_chatroom and self._chatroom_worker is not None:
+        session = self.current_session
+        load_version = self._load_version
+        if session.is_private:
+            future = self.private_message_syncer.send_private_message(
+                session.target_id,
+                text,
+            )
+        elif session.is_chatroom and self._chatroom_worker is not None:
             future = self._chatroom_worker.send_message(text)
         else:
             self.textEdit.setEnabled(True)
@@ -1159,13 +1284,17 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
             try:
                 result = future.result()
             except Exception as error:
-                self._sendFinished.emit(None, error)
+                self._safe_emit('_sendFinished', None, error, load_version)
             else:
-                self._sendFinished.emit(result, None)
+                self._safe_emit('_sendFinished', result, None, load_version)
 
         start_background_thread(wait_result)
 
-    def _on_send_finished(self, result, error):
+    def _on_send_finished(self, result, error, load_version):
+        if load_version != self._load_version:
+            self.textEdit.setEnabled(True)
+            self._update_send_button()
+            return
         self.textEdit.setEnabled(True)
         if error is not None:
             self._show_error(get_exception_string(error))
@@ -1173,11 +1302,6 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
             return
 
         self.textEdit.clear()
-        if self.current_session is not None and self.current_session.is_private:
-            self._render_chat_messages(
-                self._store.get_messages(self.current_session.target_id),
-                show_sender=False,
-            )
 
     def on_private_messages(self, messages):
         if self.current_session is None or not self.current_session.is_private:
@@ -1188,13 +1312,90 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         ):
             return
 
-        self._render_chat_messages(
-            self._store.get_messages(self.current_session.target_id),
-            show_sender=False,
-        )
-        account_mgr.GlobalAccountContainer.get_current_manager().mark_private_session_read(
+        latest, has_more, cursor = self._store.get_messages_page(
             self.current_session.target_id
         )
+        was_empty = not self._private_messages
+        if was_empty:
+            self._private_has_more = has_more
+            self._private_cursor = cursor
+            self._clear_message_widgets()
+        existing = {
+            self._message_key(message): message
+            for message in self._private_messages
+        }
+        incoming_by_key = {
+            self._message_key(message): message
+            for message in messages
+        }
+        updated_keys = set()
+        for key, loaded_message in existing.items():
+            update = incoming_by_key.get(key)
+            if update is None or loaded_message.is_read == update.is_read:
+                continue
+            loaded_message.is_read = update.is_read
+            updated_keys.add(key)
+
+        if updated_keys:
+            for row in range(self.listWidget.count()):
+                item = self.listWidget.item(row)
+                if item.data(Qt.UserRole) not in updated_keys:
+                    continue
+                widget = self.listWidget.itemWidget(item)
+                if isinstance(widget, ChatMessageWidget):
+                    widget.update_read_status(
+                        incoming_by_key[item.data(Qt.UserRole)].is_read
+                    )
+
+        new_messages = [
+            message for message in latest
+            if self._message_key(message) not in existing
+        ]
+        if new_messages:
+            new_messages.sort(
+                key=lambda message: (message.timestamp, message.message_id)
+            )
+            latest_loaded = (
+                self._private_messages[-1]
+                if self._private_messages
+                else None
+            )
+            if latest_loaded is not None and (
+                    new_messages[0].timestamp,
+                    new_messages[0].message_id,
+            ) < (latest_loaded.timestamp, latest_loaded.message_id):
+                merged = self._private_messages + new_messages
+                merged.sort(
+                    key=lambda message: (message.timestamp, message.message_id)
+                )
+                self._private_messages = merged
+                self._render_chat_messages(
+                    self._private_messages,
+                    show_sender=False,
+                )
+            else:
+                self.listWidget.setUpdatesEnabled(False)
+                try:
+                    for message in new_messages:
+                        item, widget = self._create_chat_message_item(
+                            message,
+                            show_sender=False,
+                        )
+                        self.listWidget.addItem(item)
+                        self.listWidget.setItemWidget(item, widget)
+                        self._adjust_message_item_height(item)
+                        self._private_messages.append(message)
+                finally:
+                    self.listWidget.setUpdatesEnabled(True)
+                    self._refresh_message_list_layout()
+                self.listWidget.scrollToBottom()
+                QTimer.singleShot(0, self._load_visible_images)
+                if was_empty:
+                    QTimer.singleShot(200, self._enable_private_scroll)
+        if self.private_message_syncer is not None:
+            self.private_message_syncer.mark_private_session_read(
+                self.current_session.target_id
+            )
 
     def show_more_menu(self):
         menu = base_ui.BaseQMenu(self)

@@ -39,6 +39,20 @@ class WsMessage:
             int(data.get('create_time', 0)),
         )
 
+    @classmethod
+    def from_proto(cls, data):
+        return cls(
+            int(data.msg_id),
+            int(data.msg_type),
+            data.text,
+            WsMessageUser(
+                int(data.user.user_id),
+                data.user.user_name,
+                data.user.portrait.split('?', 1)[0],
+            ),
+            int(data.create_time),
+        )
+
 
 @dataclass
 class WsMsgGroup:
@@ -54,6 +68,22 @@ class WsMsgGroup:
             [WsMessage.from_dict(item) for item in data.get('messages', [])],
         )
 
+    @classmethod
+    def from_group_proto(cls, data):
+        return cls(
+            int(data.info.group_id),
+            int(data.info.group_type),
+            [WsMessage.from_proto(item) for item in data.messages],
+        )
+
+    @classmethod
+    def from_push_proto(cls, data):
+        return cls(
+            int(data.group_id),
+            int(data.group_type),
+            [WsMessage.from_proto(item) for item in data.messages],
+        )
+
 
 @dataclass
 class WsMsgGroups:
@@ -67,6 +97,25 @@ class WsMsgGroups:
 
     def __getitem__(self, index):
         return self.groups[index]
+
+    @classmethod
+    def from_group_response(cls, response):
+        return cls([
+            WsMsgGroup.from_group_proto(group)
+            for group in response.data.groups
+            if group.info.group_id
+        ])
+
+    @classmethod
+    def from_push_response(cls, response):
+        if (
+                not response.data.push.HasField('group')
+                or not response.data.push.group.group_id
+        ):
+            return cls()
+        return cls([
+            WsMsgGroup.from_push_proto(response.data.push.group)
+        ])
 
 
 @dataclass
@@ -504,6 +553,7 @@ class ChatroomMsg:
         ).split('?', 1)[0]
 
         return models.ChatMessage(
+            session_type=models.ChatSessionType.CHATROOM,
             session_key=f'chatroom:{chatroom_id}',
             message_id=self.msg_id,
             sender_id=self.user_id,
@@ -647,6 +697,10 @@ class PrivateMessageAccount:
     @property
     def stoken(self):
         return self.source.STOKEN
+
+    @property
+    def cuid(self):
+        return self.source.cuid
 
     @property
     def cuid_galaxy2(self):

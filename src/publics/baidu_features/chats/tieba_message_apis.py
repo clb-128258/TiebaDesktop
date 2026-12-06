@@ -17,6 +17,8 @@ from publics.baidu_features.chats.network.tieba_message_network import (
 from publics.baidu_features.chats.structs.data_classes import *
 from publics.baidu_features.chats.network.tieba_message_protocol import WS_PUBLIC_KEY
 
+from proto.PrivateMessage_pb2 import GetGroupMsgReqIdl, GetGroupMsgResIdl
+
 
 def _check_response_error(result):
     error = getattr(result, 'err', None)
@@ -98,6 +100,12 @@ class TiebaMessageClient:
             return ProxyConfig(self._proxy)
         return self._proxy
 
+    def _message_cuid(self):
+        return (
+            f'{self._account.cuid}'
+            f'|com.baidu.tieba{protocol.MESSAGE_CLIENT_VERSION}'
+        )
+
     async def _ensure_profile(self):
         if self._account.user_id and self._account.nick_name:
             return
@@ -146,6 +154,7 @@ class TiebaMessageClient:
         private = PrivateMessageConnection(
             self._account.ws_sec_key,
             proxy=self._proxy,
+            cuid=self._message_cuid(),
         )
         await private.connect()
 
@@ -153,6 +162,15 @@ class TiebaMessageClient:
             device = {
                 '_client_type': '2',
                 '_client_version': protocol.MESSAGE_CLIENT_VERSION,
+                'cuid': self._account.cuid,
+                'cuid_galaxy2': self._account.cuid_galaxy2,
+                'c3_aid': self._account.c3_aid,
+                'client_id': self._account.client_id,
+                'sample_id': self._account.sample_id,
+                'z_id': self._account.zid,
+                'timestamp': str(int(time.time() * 1000)),
+                '_msg_status': '1',
+                'pversion': '1.0.3',
             }
             rsa_cipher = load_der_public_key(WS_PUBLIC_KEY)
             secret_key = rsa_cipher.encrypt(self._account.ws_sec_key, PKCS1v15())
@@ -160,7 +178,8 @@ class TiebaMessageClient:
                 self._account.bduss,
                 device,
                 secret_key,
-                cuid=f'-|com.baidu.tieba{protocol.MESSAGE_CLIENT_VERSION}',
+                stoken=self._account.stoken,
+                cuid=self._message_cuid(),
             )
             response_body = await private.send(
                 request_body,
@@ -189,14 +208,20 @@ class TiebaMessageClient:
 
             for group in result['groups']:
                 group_id = int(group['group_id'])
-            if int(group['group_type']) == protocol.GROUP_TYPE_PRIVATE_MSG:
-                self._message_ids.priv_gid = group_id
-                self._private_group_ids.add(group_id)
-                self._message_ids.update_msg_id(group_id, int(group['last_msg_id']))
+                if int(group['group_type']) == protocol.GROUP_TYPE_PRIVATE_MSG:
+                    self._message_ids.priv_gid = (
+                        self._message_ids.priv_gid or group_id
+                    )
+                    self._private_group_ids.add(group_id)
+                    self._message_ids.update_msg_id(
+                        group_id,
+                        int(group['last_msg_id']),
+                    )
         except BaseException:
             await private.close()
             raise
 
+        private.start_heartbeat()
         self._private = private
         self._private_forwarder = asyncio.create_task(self._forward_private_messages())
 
@@ -205,27 +230,25 @@ class TiebaMessageClient:
         while private is not None:
             groups = await private.message_queue.get()
             self._track_private_groups(groups)
-            await self.private_message_queue.put(WsMsgGroups([
-                WsMsgGroup.from_dict(group) for group in groups
-            ]))
+            await self.private_message_queue.put(groups)
 
     def _track_private_groups(self, groups):
         for group in groups:
-            group_id = int(group['group_id'])
-            if int(group['group_type']) == protocol.GROUP_TYPE_PRIVATE_MSG:
+            group_id = int(group.group_id)
+            if int(group.group_type) == protocol.GROUP_TYPE_PRIVATE_MSG:
                 if not self._message_ids.priv_gid:
                     self._message_ids.priv_gid = group_id
             else:
                 continue
 
-            for message in group['messages']:
-                user_id = int(message['user']['user_id'])
+            for message in group.messages:
+                user_id = int(message.user.user_id)
                 if not user_id:
                     continue
-                self._message_ids.update_pulled_msg_id(user_id, int(message['msg_id']))
-                if int(message['msg_type']) != protocol.MSG_TYPE_READED:
+                self._message_ids.update_pulled_msg_id(user_id, int(message.msg_id))
+                if int(message.msg_type) != protocol.MSG_TYPE_READED:
                     continue
-                content = json_value(message['text'], {})
+                content = json_value(message.text, {})
                 if content.get('eventId') != 22001:
                     continue
                 read_msg_id = content.get('eventParam', {}).get('readMsgId', 0)
@@ -438,29 +461,32 @@ class TiebaMessageClient:
             0 if from_start else self._message_ids.get_msg_id(group_id)
             for group_id in group_ids
         ]
-        request_body = protocol.pack_get_group_msg_req(
-            group_ids,
-            msg_ids,
-            get_type,
-            cuid=f'{self._account.source.cuid}|com.baidu.tieba{protocol.MESSAGE_CLIENT_VERSION}',
-        )
+        request = GetGroupMsgReqIdl(cuid=self._message_cuid())
+        request.data.get_type = str(get_type)
+        for group_id, msg_id in zip(group_ids, msg_ids):
+            request.data.group.add(
+                group_id=group_id,
+                msg_id=msg_id,
+            )
         response_body = await self._private.send(
-            request_body,
+            request.SerializeToString(),
             protocol.CMD_GET_GROUP_MSG,
         )
-        groups = protocol.parse_get_group_msg_res(response_body)
+        response = GetGroupMsgResIdl.FromString(response_body)
+        protocol.raise_proto_error(response.error)
+        groups = WsMsgGroups.from_group_response(response)
         for group in groups:
-            if int(group['group_type']) == protocol.GROUP_TYPE_PRIVATE_MSG:
-                group_id = int(group['group_id'])
+            if int(group.group_type) == protocol.GROUP_TYPE_PRIVATE_MSG:
+                group_id = int(group.group_id)
                 self._private_group_ids.add(group_id)
-                if group['messages']:
+                if group.messages:
                     self._message_ids.set_msg_id(
                         group_id,
-                        max(int(message['msg_id']) for message in group['messages']),
+                        max(int(message.msg_id) for message in group.messages),
                     )
         self._track_private_groups(groups)
 
-        return WsMsgGroups([WsMsgGroup.from_dict(group) for group in groups])
+        return groups
 
     async def set_msg_readed(self, message, group_id=None):
         """上报一条收到的私信为已读。"""

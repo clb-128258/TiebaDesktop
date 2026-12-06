@@ -49,6 +49,7 @@ class ChatroomMessageType(enum.IntEnum):
         ThreadShare: 转发贴子
         OnlineUsersCountUpdate: 群聊在线人数更新
         RecallNotice: 撤回系统提示
+        SelfRecallNotice: 撤回自己消息的提示
 
         CloudCallUnknown: [106] 作用未知，可能与云控相关
         Unknown: 未知类型
@@ -58,9 +59,12 @@ class ChatroomMessageType(enum.IntEnum):
     Voice = 3
     MemeImage = 4
     ThreadShare = 7010
+
     OnlineUsersCountUpdate = 101
     CloudCallUnknown = 106
+
     RecallNotice = 7002
+    SelfRecallNotice = 7015
 
     Unknown = 0
 
@@ -69,7 +73,7 @@ class ChatroomMessageType(enum.IntEnum):
         return cls.Unknown
 
     def is_sys_msg(self):
-        sys_msg_types = [self.RecallNotice]
+        sys_msg_types = [self.RecallNotice, self.SelfRecallNotice]
         return self.value in sys_msg_types
 
 
@@ -86,6 +90,7 @@ class ChatMessage:
     sender_name: str = ''
     sender_portrait: str = ''
 
+    session_type: ChatSessionType = None
     msg_type: int = 1
     text: str = ''
 

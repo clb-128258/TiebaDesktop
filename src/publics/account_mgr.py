@@ -1,6 +1,5 @@
 """贴吧账号管理器"""
 import asyncio
-import concurrent.futures
 import os
 import shutil
 from typing import Optional
@@ -46,9 +45,8 @@ class TiebaAccount(QObject):
         nickname (str): 用户新版昵称
         uid (int): 百度用户 ID
 
+        baidu_id (int): baidu_id，风控字段
         aiotieba_account (aiotieba.Account): aiotieba 的账户信息容器，内含各种贴吧 API 请求参数
-        private_message_service (PrivateMessageService): 私信长连接容器
-
         is_current (bool): 是否为当前激活账号
     """
 
@@ -66,9 +64,6 @@ class TiebaAccount(QObject):
         self.aiotieba_account = aiotieba.Account()
 
         self.is_current = False
-        self.private_message_service = None
-        self._private_message_store = None
-        self._private_message_callback = None
 
     def init_access_infos(self):
         async def get_access_info():
@@ -124,57 +119,6 @@ class TiebaAccount(QObject):
 
         self.is_current = current_bduss == self.bduss
 
-    def ensure_private_message_connection(self, on_messages):
-        """
-        建立私信 WebSocket 连接
-        """
-        from publics.baidu_features.chats.private_message_service import (
-            PrivateMessageService,
-        )
-        from publics.baidu_features.chats.storage import ChatStore
-
-        if not self.uid or not self.bduss:
-            return False
-
-        self._private_message_callback = on_messages
-        if self._private_message_store is None:
-            self._private_message_store = ChatStore(self.uid)
-        if self.private_message_service is None:
-            self.private_message_service = PrivateMessageService(
-                self,
-                self._private_message_store,
-                self._forward_private_messages,
-            )
-        if not self.private_message_service.is_running():
-            self.private_message_service.start()
-        return True
-
-    def _forward_private_messages(self, messages):
-        if self.is_current and self._private_message_callback is not None:
-            self._private_message_callback(messages)
-
-    def close_private_message_connection(self, wait=True):
-        """账号生命周期结束时关闭私信连接"""
-        service = self.private_message_service
-        if service is not None:
-            if wait:
-                stopped = service.stop(wait=True)
-                if not stopped:
-                    app_logger.log_WARN(
-                        f'[account manager] private message service {self.uid} '
-                        'did not stop in time'
-                    )
-                    return
-            else:
-                service.request_stop()
-                return
-
-        if self._private_message_store is not None:
-            self._private_message_store.close()
-        self.private_message_service = None
-        self._private_message_store = None
-        self._private_message_callback = None
-
     def to_json(self):
         json_data = {'bduss': self.bduss, 'stoken': self.stoken,
                      'portrait': self.portrait,
@@ -199,71 +143,12 @@ class AccountManager(QObject):
     accountStateChanged = pyqtSignal()  # 添加、删除、切换、刷新账号时会发出此信号
     addAccountFailed = pyqtSignal(str)  # 添加新账号失败时发出此信号
 
-    privateMessagesReceived = pyqtSignal(object)  # 有新私信
-
     def __init__(self):
         super().__init__()
 
         self.account_list = []
         self.current_account = TiebaAccount()
-
         self.__is_switching_account = False
-
-    def _start_private_message_connection(self):
-        account = self.current_account
-        if not account or not account.uid:
-            return
-        try:
-            if account.ensure_private_message_connection(
-                    self.privateMessagesReceived.emit
-            ):
-                app_logger.log_INFO(
-                    f'websocket connection ready for account {account.uid}'
-                )
-        except Exception as error:
-            app_logger.log_exception(error)
-
-    @staticmethod
-    def _close_account_private_message_connection(account, wait=True):
-        if account is None:
-            return
-        try:
-            account.close_private_message_connection(wait=wait)
-        except Exception as error:
-            app_logger.log_exception(error)
-
-    def _close_all_private_message_connections(self, wait=True):
-        for account in list(self.account_list):
-            self._close_account_private_message_connection(account, wait=wait)
-
-    def shutdown_private_message_connection(self):
-        self._close_all_private_message_connections(wait=False)
-
-    def send_private_message(self, peer_user_id, content):
-        account = self.current_account
-        try:
-            ready = account.ensure_private_message_connection(
-                self.privateMessagesReceived.emit
-            )
-        except Exception as error:
-            ready = False
-            app_logger.log_exception(error)
-        if not ready or account.private_message_service is None:
-            future = concurrent.futures.Future()
-            future.set_exception(RuntimeError('当前账号的私信连接尚未建立'))
-            return future
-        return account.private_message_service.send_message(peer_user_id, content)
-
-    def mark_private_session_read(self, peer_user_id):
-        account = self.current_account
-        try:
-            account.ensure_private_message_connection(
-                self.privateMessagesReceived.emit
-            )
-        except Exception as error:
-            app_logger.log_exception(error)
-        if account.private_message_service is not None:
-            account.private_message_service.mark_read(peer_user_id)
 
     def load_accounts_list_async(self):
         funcs.start_background_thread(self.load_accounts_list)
@@ -273,7 +158,6 @@ class AccountManager(QObject):
             return
 
         self.__is_switching_account = True
-        self._close_all_private_message_connections(wait=True)
         last_current_uid = self.current_account.uid
 
         self.account_list.clear()
@@ -302,7 +186,6 @@ class AccountManager(QObject):
                 a.init_access_infos()
 
         self.__is_switching_account = False
-        self._start_private_message_connection()
         if last_current_uid != self.current_account.uid or last_current_uid == self.current_account.uid == 0:
             self.accountSwitched.emit(self.current_account)
 
@@ -354,7 +237,6 @@ class AccountManager(QObject):
                         account_object.init_access_infos()
                         self.current_account = account_object
                         current_replaced = True
-                    self._close_account_private_message_connection(i)
                     self.account_list.remove(i)
                     break
 
@@ -374,8 +256,6 @@ class AccountManager(QObject):
                 not self.__is_switching_account
                 and (last_current_uid != self.current_account.uid or current_replaced)
         ):
-            self._start_private_message_connection()
-        if last_current_uid != self.current_account.uid:
             self.accountSwitched.emit(self.current_account)
 
         self.accountStateChanged.emit()
@@ -390,7 +270,6 @@ class AccountManager(QObject):
 
         for i in self.account_list.copy():
             if i.uid == uid:
-                self._close_account_private_message_connection(i)
                 webview_dir = f'{consts.datapath}/webview_data/{i.uid}'
                 if os.path.isdir(webview_dir):
                     shutil.rmtree(webview_dir)
@@ -407,8 +286,6 @@ class AccountManager(QObject):
         # 保存登录信息
         self.save_accounts_list()
 
-        if last_current_uid != self.current_account.uid:
-            self._start_private_message_connection()
         if last_current_uid != self.current_account.uid:
             self.accountSwitched.emit(self.current_account)
 
@@ -440,7 +317,6 @@ class AccountManager(QObject):
         # 保存登录信息
         self.save_accounts_list()
 
-        self._start_private_message_connection()
         self.__is_switching_account = False
         self.accountSwitched.emit(self.current_account)
         self.accountStateChanged.emit()
@@ -449,7 +325,6 @@ class AccountManager(QObject):
         funcs.start_background_thread(self.clear_all_accounts)
 
     def clear_all_accounts(self):
-        self._close_all_private_message_connections(wait=True)
         self.account_list.clear()
         self.current_account = TiebaAccount()
 
@@ -468,7 +343,6 @@ class AccountManager(QObject):
             return
 
         self.__is_switching_account = True
-        self._close_all_private_message_connections(wait=True)
 
         # 留存当前账号信息
         current_uid = self.current_account.uid
@@ -502,7 +376,7 @@ class AccountManager(QObject):
         self.blockSignals(False)
         self.__is_switching_account = False
 
-        self._start_private_message_connection()
+        self.accountSwitched.emit(self.current_account)
         self.accountStateChanged.emit()
 
     def get_account_by_uid_portrait(self,
@@ -511,6 +385,15 @@ class AccountManager(QObject):
         for a in self.account_list:
             if a.uid == uid or a.portrait == portrait:
                 return a
+
+        return None
+
+    def get_account_by_bduss(self, bduss: str = '') -> Optional[TiebaAccount]:
+        for a in self.account_list:
+            if a.bduss == bduss:
+                return a
+
+        return None
 
 
 class GlobalAccountContainer:

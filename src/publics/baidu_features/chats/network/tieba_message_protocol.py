@@ -23,7 +23,6 @@ CHAT_APPID = 10773430
 CHAT_SDK_VERSION = 11250036
 BLCP_SDK_VERSION = '3460016'
 
-APP_SALT = b'tiebaclient!!!'
 WS_KDF_SALT = b'\xa4\x0b\xc8\x34\xd6\x95\xf3\x13'
 BLCP_FRAME_PREFIX = b'lcp\x01'
 WS_PUBLIC_KEY = binascii.a2b_base64(
@@ -31,8 +30,10 @@ WS_PUBLIC_KEY = binascii.a2b_base64(
 )
 
 CMD_INIT_WS = 1001
+CMD_PING = 1003
 CMD_GET_GROUP_MSG = 202003
 CMD_PUSH_NOTIFY = 202006
+CMD_PUSH_MESSAGE = 202009
 CMD_SEND_PRIVATE_MSG = 205001
 CMD_SET_MSG_READED = 205006
 
@@ -192,19 +193,12 @@ def _raise_server_error(error_data):
         raise aiotieba.exception.TiebaServerError(code, message)
 
 
-def compute_sign(data, salt):
-    """计算贴吧客户端参数签名。"""
-    md5 = hashlib.md5()
-    for key, value in sorted(data):
-        md5.update(f'{key}={value}'.encode())
-    md5.update(salt)
-    return md5.hexdigest()
-
-
-def sign_params(data, salt=APP_SALT):
-    """为参数二元组列表追加贴吧签名。"""
-    data.append(('sign', compute_sign(data, salt)))
-    return data
+def raise_proto_error(error):
+    if error.errorno:
+        raise aiotieba.exception.TiebaServerError(
+            int(error.errorno),
+            error.errmsg,
+        )
 
 
 def user_id2bduk(user_id):
@@ -391,64 +385,6 @@ def parse_set_msg_readed_res(data):
     }
 
 
-def pack_get_group_msg_req(group_ids, msg_ids, get_type, cuid=''):
-    groups = []
-    for group_id, msg_id in zip(group_ids, msg_ids):
-        group = _pack_fields(
-            _varint_field(1, int(group_id)),
-            _varint_field(2, int(msg_id)),
-        )
-        groups.append(_message_field(6, group))
-
-    data = _pack_fields(
-        *groups,
-        _string_field(7, str(get_type)),
-    )
-    return _pack_fields(
-        _string_field(1, cuid),
-        _message_field(2, data),
-    )
-
-
-def parse_get_group_msg_res(data):
-    _raise_server_error(data)
-    root = _parse_message(data)
-    data_fields = _parse_message(_first_field(root, 2, b''))
-
-    groups = []
-    for group_item in _all_fields(data_fields, 1):
-        group_fields = _parse_message(group_item)
-        group_info = _parse_message(_first_field(group_fields, 1, b''))
-        group_id = int(_first_field(group_info, 1, 0))
-        if not group_id:
-            continue
-
-        messages = []
-        for msg_item in _all_fields(group_fields, 2):
-            msg_fields = _parse_message(msg_item)
-            user_fields = _parse_message(_first_field(msg_fields, 10, b''))
-            messages.append({
-                'msg_id': int(_first_field(msg_fields, 1, 0)),
-                'msg_type': int(_first_field(msg_fields, 3, 0)),
-                'text': _to_text(_first_field(msg_fields, 5, '')),
-                'create_time': int(_first_field(msg_fields, 8, 0)),
-                'user': {
-                    'user_id': int(_first_field(user_fields, 1, 0)),
-                    'user_name': _to_text(_first_field(user_fields, 2, '')),
-                    'portrait': _to_text(
-                        _first_field(user_fields, 4, '')
-                    ).split('?', 1)[0],
-                },
-            })
-
-        groups.append({
-            'group_id': group_id,
-            'group_type': int(_first_field(group_info, 20, 0)),
-            'messages': messages,
-        })
-    return groups
-
-
 def parse_push_notify_res(data):
     """解析私信与互动消息的 WebSocket 推送提示。"""
     root = _parse_message(data)
@@ -462,8 +398,8 @@ def parse_push_notify_res(data):
         notices.append({
             'group_id': group_id,
             'msg_id': int(_first_field(info, 2, 0)),
+            'push_time': int(_first_field(info, 3, 0)),
             'note_type': int(_first_field(info, 4, 0)),
-            'create_time': int(_to_text(_first_field(info, 6, '')) or 0),
             'group_type': int(_first_field(info, 7, 0)),
         })
     return notices

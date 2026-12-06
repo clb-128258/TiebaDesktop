@@ -40,12 +40,12 @@ def is_ssl_required():
     return not need_verify
 
 
-def generate_sign_key(str_dict: dict, key: str = 'tiebaclient!!!'):
+def generate_sign_key(str_dict: dict, salt: str = 'tiebaclient!!!'):
     """计算贴吧表单签名"""
     form_content = ''
-    for k, v in str_dict.items():
+    for k, v in sorted(str_dict.items()):
         form_content += f'{k}={v}'
-    form_content += key
+    form_content += salt
     md5_key = hashlib.md5(form_content.encode()).hexdigest().upper()
 
     return md5_key

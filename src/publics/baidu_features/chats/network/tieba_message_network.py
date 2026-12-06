@@ -12,6 +12,8 @@ import consts
 import aiohttp
 
 from publics.baidu_features.chats.network import tieba_message_protocol as protocol
+from publics.baidu_features.chats.structs.data_classes import WsMsgGroups
+from proto.PrivateMessage_pb2 import GetGroupMsgResIdl, PushMessageResIdl
 
 
 class MessageConnectionError(RuntimeError):
@@ -32,13 +34,24 @@ def _resolve_proxy(proxy):
 class PrivateMessageConnection:
     """贴吧私信 WebSocket 连接"""
 
-    def __init__(self, ws_sec_key, proxy=True, read_timeout=8):
+    def __init__(
+            self,
+            ws_sec_key,
+            proxy=True,
+            read_timeout=8,
+            cuid='',
+            heartbeat_interval=180,
+    ):
         self._ws_sec_key = ws_sec_key
         self._proxy = proxy
         self._read_timeout = read_timeout
+        self._cuid = cuid
+        self._heartbeat_interval = heartbeat_interval
         self._session = None
         self._websocket = None
         self._dispatcher = None
+        self._heartbeater = None
+        self._closing = False
         self._pending = {}
         self._req_id = int(time.time())
         self.message_queue = asyncio.Queue()
@@ -57,6 +70,7 @@ class PrivateMessageConnection:
         if self.is_open:
             return
         await self.close()
+        self._closing = False
 
         proxy_url, proxy_auth = _resolve_proxy(self._proxy)
         self._session = aiohttp.ClientSession(
@@ -79,7 +93,11 @@ class PrivateMessageConnection:
                 headers={
                     aiohttp.hdrs.SEC_WEBSOCKET_EXTENSIONS: 'im_version=2.3',
                     aiohttp.hdrs.ACCEPT_ENCODING: 'gzip',
-                    aiohttp.hdrs.USER_AGENT: f'TiebaDesktop/{consts.APP_VERSION_STR}',
+                    aiohttp.hdrs.CONTENT_TYPE: 'application/octet-stream',
+                    aiohttp.hdrs.USER_AGENT: (
+                        f'TiebaDesktop/{consts.APP_VERSION_STR}'
+                    ),
+                    'cuid': self._cuid,
                 },
                 timeout=10,
                 autoclose=True,
@@ -97,8 +115,10 @@ class PrivateMessageConnection:
         self._dispatcher = asyncio.create_task(self._dispatch())
 
     async def close(self):
+        self._closing = True
         websocket, self._websocket = self._websocket, None
         dispatcher, self._dispatcher = self._dispatcher, None
+        heartbeater, self._heartbeater = self._heartbeater, None
         session, self._session = self._session, None
 
         error = MessageConnectionError('private message websocket closed')
@@ -110,6 +130,10 @@ class PrivateMessageConnection:
         if websocket is not None:
             with contextlib.suppress(Exception):
                 await websocket.close()
+        if heartbeater is not None and not heartbeater.done():
+            heartbeater.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await heartbeater
         if dispatcher is not None and not dispatcher.done():
             dispatcher.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -128,6 +152,25 @@ class PrivateMessageConnection:
                     self._ws_sec_key,
                     message.data,
                 )
+                if cmd == protocol.CMD_PUSH_MESSAGE:
+                    try:
+                        response = PushMessageResIdl.FromString(body)
+                        protocol.raise_proto_error(response.error)
+                        groups = WsMsgGroups.from_push_response(response)
+                    except Exception:
+                        continue
+                    if groups.groups:
+                        await self.message_queue.put(groups)
+                    continue
+                if cmd == protocol.CMD_PUSH_NOTIFY:
+                    try:
+                        notices = protocol.parse_push_notify_res(body)
+                    except Exception:
+                        continue
+                    if notices:
+                        await self.notify_queue.put(notices)
+                    continue
+
                 future = self._pending.get(req_id)
                 if future is not None and not future.done():
                     future.set_result(body)
@@ -135,26 +178,47 @@ class PrivateMessageConnection:
 
                 if cmd == protocol.CMD_GET_GROUP_MSG:
                     try:
-                        groups = protocol.parse_get_group_msg_res(body)
+                        response = GetGroupMsgResIdl.FromString(body)
+                        protocol.raise_proto_error(response.error)
+                        groups = WsMsgGroups.from_group_response(response)
                     except Exception:
                         continue
                     await self.message_queue.put(groups)
-                elif cmd == protocol.CMD_PUSH_NOTIFY:
-                    try:
-                        notices = protocol.parse_push_notify_res(body)
-                    except Exception:
-                        continue
-                    if notices:
-                        await self.notify_queue.put(notices)
         except asyncio.CancelledError:
             raise
         except Exception:
-            pass
+            if not self._closing:
+                self.notify_queue.put_nowait([])
         finally:
+            if not self._closing:
+                self.notify_queue.put_nowait([])
             for future in list(self._pending.values()):
                 if not future.done():
                     future.set_exception(error)
             self._pending.clear()
+
+    def start_heartbeat(self):
+        if self._heartbeater is not None:
+            self._heartbeater.cancel()
+        self._heartbeater = asyncio.create_task(self._heartbeat_loop())
+
+    async def _heartbeat_loop(self):
+        try:
+            while True:
+                await asyncio.sleep(self._heartbeat_interval)
+                await self.send(
+                    b'',
+                    protocol.CMD_PING,
+                    encrypt=True,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            websocket = self._websocket
+            if websocket is not None:
+                with contextlib.suppress(Exception):
+                    await websocket.close()
+            self.notify_queue.put_nowait([])
 
     async def send(self, body, cmd, encrypt=True):
         websocket = self._websocket

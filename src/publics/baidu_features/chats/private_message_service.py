@@ -8,16 +8,25 @@ import time
 
 from publics import app_logger
 from publics.baidu_features.chats.tieba_message_apis import TiebaMessageClient
+from publics.baidu_features.chats.network.tieba_message_protocol import (
+    GROUP_TYPE_PRIVATE_MSG,
+    MSG_TYPE_READED,
+)
 
-from publics.baidu_features.chats.structs.models import ChatMessage
+from publics.baidu_features.chats.structs.models import ChatMessage, ChatSessionType
+from publics.baidu_features.chats.structs.chatroom_data_parser import json_value
 
 
 class PrivateMessageService:
     """在独立事件循环线程中维护单个账号的私信 WebSocket"""
 
-    def __init__(self, account, store, on_messages):
+    PERIODIC_SYNC_INTERVAL = 360
+
+    def __init__(self, account, on_messages):
         self.account = account
-        self.store = store
+        from publics.baidu_features.chats.storage import ChatStore
+
+        self.store = ChatStore(account.uid)
         self.on_messages = on_messages
         self._thread = None
         self._loop = None
@@ -25,7 +34,6 @@ class PrivateMessageService:
         self._main_task = None
         self._stop_event = threading.Event()
         self._latest_incoming = {}
-        self._peer_to_group = {}
         self._start_synced_groups = set()
         self._initial_sync_done = False
 
@@ -38,7 +46,12 @@ class PrivateMessageService:
             name=f'private-message-{getattr(self.account, "uid", 0)}',
             daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            self._thread = None
+            self.store.close()
+            raise
 
     def request_stop(self):
         """请求后台连接尽快关闭，但不等待线程退出。"""
@@ -76,6 +89,7 @@ class PrivateMessageService:
             result = await self._client.send_msg(int(peer_user_id), str(content))
             timestamp = int(time.time())
             message = ChatMessage(
+                session_type=ChatSessionType.PRIVATE,
                 session_key=f'private:{int(peer_user_id)}',
                 message_id=int(result.msg_id),
                 sender_id=self._client.user_id,
@@ -84,7 +98,7 @@ class PrivateMessageService:
                 msg_type=1,
                 text=str(content),
                 timestamp=timestamp,
-                is_read=True,
+                is_read=False,
                 notify=False,
             )
             if self.store.save_message(
@@ -95,7 +109,6 @@ class PrivateMessageService:
                     group_id=result.group_id,
             ):
                 if result.group_id:
-                    self._peer_to_group[int(peer_user_id)] = result.group_id
                     self.store.set_group_peer(
                         result.group_id,
                         peer_user_id,
@@ -123,7 +136,7 @@ class PrivateMessageService:
         async def report_read():
             await self._client.set_msg_readed(
                 message,
-                group_id=self._peer_to_group.get(int(peer_user_id)),
+                group_id=self.store.get_peer_group(peer_user_id),
             )
 
         try:
@@ -144,11 +157,16 @@ class PrivateMessageService:
             if not self._stop_event.is_set():
                 app_logger.log_exception(error)
         finally:
-            if self._client is not None:
-                loop.run_until_complete(self._client.close())
-                self._client = None
-            self._main_task = None
-            loop.close()
+            try:
+                if self._client is not None:
+                    loop.run_until_complete(self._client.close())
+                    self._client = None
+            except Exception as error:
+                app_logger.log_exception(error)
+            finally:
+                self.store.close()
+                self._main_task = None
+                loop.close()
 
     async def _shutdown(self):
         self._stop_event.set()
@@ -162,7 +180,10 @@ class PrivateMessageService:
                     self._client = TiebaMessageClient(self.account.aiotieba_account)
                     await self._client.start(private=True, chatroom=False)
 
-                await self._pull_messages(notify=self._initial_sync_done)
+                await self._pull_messages(
+                    notify=self._initial_sync_done,
+                    get_type=2 if self._initial_sync_done else 3,
+                )
                 self._initial_sync_done = True
                 await self._wait_for_update()
             except asyncio.CancelledError:
@@ -177,22 +198,48 @@ class PrivateMessageService:
                 await asyncio.sleep(5)
 
     async def _wait_for_update(self):
-        queue = self._client.get_private_notification_queue()
+        notification_queue = self._client.get_private_notification_queue()
+        message_queue = self._client.get_private_message_queue()
+
+        notification_task = asyncio.create_task(notification_queue.get())
+        message_task = asyncio.create_task(message_queue.get())
+
+        tasks = (notification_task, message_task)
         try:
-            notices = await asyncio.wait_for(queue.get(), timeout=12)
-        except asyncio.TimeoutError:
+            done, _ = await asyncio.wait(
+                tasks,
+                timeout=self.PERIODIC_SYNC_INTERVAL,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if not done:
             return
+
+        if message_task in done:
+            groups = message_task.result()
+            self._save_groups(groups, notify=True)
+        if notification_task not in done:
+            return
+
+        notices = notification_task.result()
         group_ids = list(dict.fromkeys(
             int(notice['group_id'])
             for notice in notices
-            if int(notice.get('group_type', 0)) == 6
+            if int(notice.get('group_type', 0)) == GROUP_TYPE_PRIVATE_MSG
         ))
         if not group_ids:
             return
-        groups = await self._client.get_group_msg(group_ids)
+        groups = await self._client.get_group_msg(
+            group_ids,
+            get_type=1,
+        )
         self._save_groups(groups, notify=True)
 
-    async def _pull_messages(self, notify):
+    async def _pull_messages(self, notify, get_type=1):
         group_ids = self._client.private_group_ids
         if not group_ids:
             return
@@ -200,6 +247,7 @@ class PrivateMessageService:
             groups = await self._client.get_group_msg(
                 group_ids,
                 from_start=True,
+                get_type=get_type,
             )
             self._start_synced_groups.update(group_ids)
             self._save_groups(groups, notify=False)
@@ -216,10 +264,14 @@ class PrivateMessageService:
             groups = await self._client.get_group_msg(
                 peer_unknown_groups,
                 from_start=True,
+                get_type=get_type,
             )
             self._start_synced_groups.update(peer_unknown_groups)
             self._save_groups(groups, notify=True)
-        groups = await self._client.get_group_msg(group_ids)
+        groups = await self._client.get_group_msg(
+            group_ids,
+            get_type=get_type,
+        )
         self._save_groups(groups, notify=True)
 
     def _save_groups(self, groups, notify):
@@ -239,7 +291,6 @@ class PrivateMessageService:
                     peer_portrait = message.user.portrait or peer_portrait
 
             if peer_user_id:
-                self._peer_to_group[peer_user_id] = group_id
                 self.store.set_group_peer(
                     group_id,
                     peer_user_id,
@@ -248,7 +299,19 @@ class PrivateMessageService:
                 )
 
             for message in group.messages:
-                if message.msg_type == 22:
+                if message.msg_type == MSG_TYPE_READED:
+                    content = json_value(message.text, {})
+                    if content.get('eventId') == 22001:
+                        read_msg_id = int(
+                            content.get('eventParam', {}).get('readMsgId', 0)
+                            or 0
+                        )
+                        newly_received.extend(
+                            self.store.mark_outgoing_read(
+                                int(message.user.user_id),
+                                read_msg_id,
+                            )
+                        )
                     continue
                 if not peer_user_id:
                     continue
@@ -266,6 +329,7 @@ class PrivateMessageService:
                     else message.user.portrait
                 )
                 chat_message = ChatMessage(
+                    session_type=ChatSessionType.PRIVATE,
                     session_key=f'private:{peer_user_id}',
                     message_id=int(message.msg_id),
                     sender_id=sender_id,
@@ -274,7 +338,7 @@ class PrivateMessageService:
                     msg_type=int(message.msg_type),
                     text=message.text,
                     timestamp=int(message.create_time or time.time()),
-                    is_read=direction == 'out',
+                    is_read=False,
                     payload={'raw': message.text},
                     notify=notify,
                     origin_msg=message

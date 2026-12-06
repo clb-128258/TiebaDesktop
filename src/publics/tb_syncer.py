@@ -13,7 +13,7 @@ from PyQt5.QtGui import QImage
 from PyQt5.QtCore import QObject, pyqtSignal
 
 import consts
-from publics import request_mgr, toasting, profile_mgr, qt_image
+from publics import request_mgr, toasting, profile_mgr, qt_image, account_mgr
 from publics.funcs import start_background_thread, system_has_network, open_url_in_browser, cut_string, \
     large_num_to_string, make_thread_content
 import publics.app_logger as logging
@@ -47,7 +47,7 @@ class UnreadMessageType:
     REPLY = "replyme"  # 回复我的
     AT = "atme"  # @我的
     AGREE = "agree"  # 点赞我的
-    OFFICIAL_SYSTEM_NOTIFICATION = "pletter"  # 系统通知（例如贴子被系统删）
+    PRIVATE = 'private'  # 私信
 
 
 class ClipboardSyncer(QObject):
@@ -188,42 +188,77 @@ class TiebaMsgSyncer(QObject):
         stoken (str): 该用户的stoken
 
     Notes:
-        该同步器可以在后台同步互动消息，网络状态等
+        该同步器可以在后台同步互动消息，网络状态，维护私信长连接等
     """
 
-    unread_msg_counts: dict = {}
     noticeCountChanged = pyqtSignal()
     activeWindow = pyqtSignal()
     privateSessionActivated = pyqtSignal(int)
-    is_running = False
-    latest_count = -1
-    latest_notify_text = ''
+    privateMessagesReceived = pyqtSignal(object)
 
     def __init__(self, bduss: str = "", stoken: str = ""):
         super().__init__()
-        self.set_account(bduss, stoken)
+
+        self.account_obj = None
+        self.bduss = ''
+        self.stoken = ''
+        self.unread_msg_counts = {}
+        self.is_running = False
+        self.latest_count = -1
+        self.latest_notify_text = ''
         self.event_queue = queue.Queue()
+        self.sync_thread = None
+
+        from publics.baidu_features.chats.private_message_manager import (
+            PrivateMessageManager,
+        )
+        self.private_message_manager = PrivateMessageManager(
+            self.privateMessagesReceived.emit
+        )
+        self.privateMessagesReceived.connect(self.on_private_messages)
+        account_mgr.GlobalAccountContainer.get_current_manager().accountSwitched.connect(
+            self._on_account_switched
+        )
+
+        self.set_account(bduss, stoken)
 
     def set_account(self, bduss: str, stoken: str):
         """重新设置账户"""
-        self.bduss = bduss
-        self.stoken = stoken
-
         # 清理上个账号的通知信息
         self.latest_notify_text = ''
+        self.latest_count = -1
+        self.unread_msg_counts = {}
         if toasting.IS_AT_LEAST_WIN10:
             toasting.windows_global_toaster.remove_toast_group('tiebaInteractMsg')
             toasting.windows_global_toaster.remove_toast_group('tiebaPrivateMsg')
 
+        self.bduss = bduss
+        self.stoken = stoken
+        account_manager = account_mgr.GlobalAccountContainer.get_current_manager()
+        self.account_obj = account_manager.get_account_by_bduss(bduss)
+        if self.is_running and self.account_obj:
+            self.private_message_manager.start(self.account_obj)
+        else:
+            self.private_message_manager.stop(wait=False)
+        if self.is_running:
+            self.event_queue.put('query_msg')
+
+    def _on_account_switched(self, account):
+        self.set_account(account.bduss, account.stoken)
+
     def start_sync(self):
         """开始状态同步"""
-        if not self.is_running:
+        if self.sync_thread is None or not self.sync_thread.is_alive():
+            self.event_queue = queue.Queue()
             self.sync_thread = start_background_thread(self.unread_notice_sync_thread)
+        if self.account_obj:
+            self.private_message_manager.start(self.account_obj)
 
     def stop_sync(self):
         """停止状态同步"""
         if self.is_running:
             self.event_queue.put('stop')
+        self.private_message_manager.stop(wait=False)
 
     def run_msg_sync_immedently(self):
         """立刻执行一次消息同步"""
@@ -231,7 +266,7 @@ class TiebaMsgSyncer(QObject):
             self.event_queue.put('query_msg')
 
     def have_basic_unread_notice(self):
-        """当前是否存在未读的点赞、回复、@通知"""
+        """当前是否存在未读的点赞、回复、@、私信通知"""
         return self.get_basic_unread_notice_count() != 0
 
     def have_unread_notice(self):
@@ -239,14 +274,30 @@ class TiebaMsgSyncer(QObject):
         return self.get_unread_notice_count(UnreadMessageType.TOTAL_COUNT) != 0
 
     def get_basic_unread_notice_count(self):
-        """获取未读的点赞、回复、@通知数"""
+        """获取未读的点赞、回复、@、私信通知数"""
         return (self.get_unread_notice_count(UnreadMessageType.AGREE) +
                 self.get_unread_notice_count(UnreadMessageType.AT) +
-                self.get_unread_notice_count(UnreadMessageType.REPLY))
+                self.get_unread_notice_count(UnreadMessageType.REPLY)+
+                self.get_unread_notice_count(UnreadMessageType.PRIVATE))
 
     def get_unread_notice_count(self, msg_type):
         """获取某个类型的未读通知数"""
-        return self.unread_msg_counts.get(msg_type, 0)
+        if msg_type != UnreadMessageType.PRIVATE:
+            return self.unread_msg_counts.get(msg_type, 0)
+        return self.private_message_manager.get_unread_count(self.account_obj)
+
+    def send_private_message(self, peer_user_id, content):
+        return self.private_message_manager.send_message(
+            self.account_obj,
+            peer_user_id,
+            content,
+        )
+
+    def mark_private_session_read(self, peer_user_id):
+        self.private_message_manager.mark_read(
+            self.account_obj,
+            peer_user_id,
+        )
 
     def save_toast_settings(self, ntype):
         profile_mgr.local_config["notify_settings"][ntype] = False
@@ -325,8 +376,8 @@ class TiebaMsgSyncer(QObject):
             icon_path = ''
             if latest.sender_portrait:
                 link = (
-                    'https://tb.himg.baidu.com/sys/portraith/item/'
-                    + latest.sender_portrait.split('?', 1)[0]
+                        'https://tb.himg.baidu.com/sys/portraith/item/'
+                        + latest.sender_portrait.split('?', 1)[0]
                 )
                 try:
                     icon_path = download_toast_icon(link)

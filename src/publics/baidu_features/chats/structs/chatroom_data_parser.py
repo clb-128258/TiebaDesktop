@@ -153,7 +153,7 @@ def normalize_chatroom_room(raw, default_fid=0):
         'name': display_name,
         'avatar': str(room_info.get('avatar') or raw.get('avatar') or ''),
         'last_message': str(msg_info.get('content') or ''),
-        'last_time': int(msg_info.get('msg_time')),
+        'last_time': int(msg_info.get('msg_time',0)),
         'unread_count': int(room_info.get('unread_num')),
         'member_num': int(
             room_info.get('member_num', 0)

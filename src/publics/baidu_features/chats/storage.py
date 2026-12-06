@@ -9,7 +9,7 @@ import time
 
 import consts
 
-from publics.baidu_features.chats.structs.models import ChatMessage, ChatSession
+from publics.baidu_features.chats.structs.models import ChatMessage, ChatSession,ChatSessionType
 
 
 def _chat_data_dir():
@@ -55,6 +55,7 @@ class ChatStore:
                     sender_id INTEGER NOT NULL DEFAULT 0,
                     sender_name TEXT NOT NULL DEFAULT '',
                     sender_portrait TEXT NOT NULL DEFAULT '',
+                    direction TEXT NOT NULL DEFAULT 'in',
                     msg_type INTEGER NOT NULL DEFAULT 1,
                     text TEXT NOT NULL DEFAULT '',
                     create_time INTEGER NOT NULL DEFAULT 0,
@@ -75,6 +76,40 @@ class ChatStore:
                     'ALTER TABLE private_messages '
                     'ADD COLUMN group_id INTEGER NOT NULL DEFAULT 0'
                 )
+            if 'direction' not in columns:
+                self._connection.execute(
+                    "ALTER TABLE private_messages "
+                    "ADD COLUMN direction TEXT NOT NULL DEFAULT 'in'"
+                )
+                self._connection.execute(
+                    "UPDATE private_messages SET direction = "
+                    "CASE WHEN sender_id = ? THEN 'out' ELSE 'in' END",
+                    (self.uid,),
+                )
+            self._connection.execute("""
+                CREATE TABLE IF NOT EXISTS chat_store_migrations (
+                    migration_id TEXT PRIMARY KEY
+                )
+            """)
+            migration_id = 'outgoing_read_receipts_v1'
+            migration = self._connection.execute(
+                'SELECT 1 FROM chat_store_migrations WHERE migration_id = ?',
+                (migration_id,),
+            ).fetchone()
+            if migration is None:
+                self._connection.execute("""
+                    UPDATE private_messages
+                    SET is_read = 0
+                    WHERE direction = 'out'
+                """)
+                self._connection.execute(
+                    'INSERT INTO chat_store_migrations (migration_id) VALUES (?)',
+                    (migration_id,),
+                )
+            self._connection.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_private_messages_peer_msg_direction
+                ON private_messages(peer_user_id, msg_id, direction)
+            """)
             self._connection.execute("""
                 CREATE TABLE IF NOT EXISTS private_groups (
                     group_id INTEGER PRIMARY KEY,
@@ -108,13 +143,14 @@ class ChatStore:
 
         payload = json.dumps(message.payload or {}, ensure_ascii=False)
         timestamp = int(message.timestamp or time.time())
-        is_read = int(message.is_read or message.direction == 'out')
+        direction = message.direction
+        is_read = int(message.is_read)
         with self._lock:
             cursor = self._connection.execute("""
                 INSERT OR IGNORE INTO private_messages (
                     group_id, peer_user_id, msg_id, sender_id, sender_name, sender_portrait,
-                     msg_type, text, create_time, is_read, payload, inserted_time
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    direction, msg_type, text, create_time, is_read, payload, inserted_time
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 int(group_id or 0),
                 peer_user_id,
@@ -122,6 +158,7 @@ class ChatStore:
                 int(message.sender_id or 0),
                 message.sender_name or '',
                 message.sender_portrait or '',
+                direction,
                 int(message.msg_type or 0),
                 message.text or '',
                 timestamp,
@@ -208,6 +245,16 @@ class ChatStore:
             'portrait': row['portrait'],
         }
 
+    def get_peer_group(self, peer_user_id):
+        with self._lock:
+            row = self._connection.execute("""
+                SELECT group_id
+                FROM private_groups
+                WHERE peer_user_id = ?
+                LIMIT 1
+            """, (int(peer_user_id),)).fetchone()
+        return int(row['group_id']) if row else 0
+
     def get_sessions(self):
         with self._lock:
             rows = self._connection.execute("""
@@ -241,34 +288,52 @@ class ChatStore:
             for row in rows
         ]
 
-    def get_messages(self, peer_user_id, limit=300):
+    def get_messages_page(self, peer_user_id, limit=30, before=None):
+        limit = max(1, int(limit))
+        params = [int(peer_user_id)]
+        before_sql = ''
+        if before is not None:
+            before_sql = 'AND (create_time < ? OR (create_time = ? AND id < ?))'
+            params.extend((int(before[0]), int(before[0]), int(before[1])))
+        params.append(limit + 1)
         with self._lock:
-            rows = self._connection.execute("""
+            rows = self._connection.execute(f"""
                 SELECT * FROM (
                     SELECT *
                     FROM private_messages
-                    WHERE peer_user_id = ?
+                    WHERE peer_user_id = ? {before_sql}
                     ORDER BY create_time DESC, id DESC
                     LIMIT ?
                 )
                 ORDER BY create_time ASC, id ASC
-            """, (int(peer_user_id), int(limit))).fetchall()
+            """, params).fetchall()
 
-        messages = []
-        for row in rows:
-            messages.append(ChatMessage(
-                session_key=f'private:{row["peer_user_id"]}',
-                message_id=row['msg_id'],
-                sender_id=row['sender_id'],
-                sender_name=row['sender_name'],
-                sender_portrait=row['sender_portrait'],
-                msg_type=row['msg_type'],
-                text=row['text'],
-                timestamp=row['create_time'],
-                payload=json.loads(row['payload'] or '{}'),
-                is_read=bool(row['is_read']),
-            ))
+        has_more = len(rows) > limit
+        if has_more:
+            rows = rows[1:]
+        cursor = (int(rows[0]['create_time']), int(rows[0]['id'])) if rows else None
+        messages = [self._row_to_message(row) for row in rows]
+        return messages, has_more, cursor
+
+    def get_messages(self, peer_user_id, limit=300):
+        messages, _, _ = self.get_messages_page(peer_user_id, limit)
         return messages
+
+    @staticmethod
+    def _row_to_message(row):
+        return ChatMessage(
+            session_type=ChatSessionType.PRIVATE,
+            session_key=f'private:{row["peer_user_id"]}',
+            message_id=row['msg_id'],
+            sender_id=row['sender_id'],
+            sender_name=row['sender_name'],
+            sender_portrait=row['sender_portrait'],
+            msg_type=row['msg_type'],
+            text=row['text'],
+            timestamp=row['create_time'],
+            payload=json.loads(row['payload'] or '{}'),
+            is_read=bool(row['is_read']),
+        )
 
     def mark_read(self, peer_user_id):
         with self._lock:
@@ -278,6 +343,37 @@ class ChatStore:
                 WHERE peer_user_id = ? AND direction = 'in'
             """, (int(peer_user_id),))
             self._connection.commit()
+
+    def mark_outgoing_read(self, peer_user_id, read_msg_id):
+        peer_user_id = int(peer_user_id or 0)
+        read_msg_id = int(read_msg_id or 0)
+        if not peer_user_id or not read_msg_id:
+            return []
+
+        with self._lock:
+            rows = self._connection.execute("""
+                SELECT * FROM private_messages
+                WHERE peer_user_id = ?
+                    AND direction = 'out'
+                    AND msg_id <= ?
+                    AND is_read = 0
+            """, (peer_user_id, read_msg_id)).fetchall()
+            if not rows:
+                return []
+            self._connection.execute("""
+                UPDATE private_messages
+                SET is_read = 1
+                WHERE peer_user_id = ?
+                    AND direction = 'out'
+                    AND msg_id <= ?
+                    AND is_read = 0
+            """, (peer_user_id, read_msg_id))
+            self._connection.commit()
+
+        messages = [self._row_to_message(row) for row in rows]
+        for message in messages:
+            message.is_read = True
+        return messages
 
     def total_unread(self):
         with self._lock:

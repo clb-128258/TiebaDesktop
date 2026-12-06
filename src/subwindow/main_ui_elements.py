@@ -88,7 +88,8 @@ class TrayIcon(QSystemTrayIcon):
     def update_tooltip(self):
         interact_type_index = {UnreadMessageType.AGREE: '点赞',
                                UnreadMessageType.AT: '@',
-                               UnreadMessageType.REPLY: '回复'}
+                               UnreadMessageType.REPLY: '回复',
+                               UnreadMessageType.PRIVATE: '私信'}
         base_text = '贴吧桌面'
 
         account = self.main_window.account_manager.current_account
@@ -1048,21 +1049,11 @@ class MainWindow(BaseQMainWindow, mainwindow.Ui_MainWindow):
 
         self.init_profile_menu()
         self.init_pages()
-        self.account_manager.privateMessagesReceived.connect(
-            self.interactionlist.on_private_messages
-        )
-        self.account_manager.privateMessagesReceived.connect(
-            self.notice_syncer.on_private_messages
-        )
-        self.account_manager.privateMessagesReceived.connect(
-            lambda _: self.set_unread_count()
-        )
-        self.notice_syncer.noticeCountChanged.connect(
-            self.interactionlist.refresh_sessions
-        )
-        self.notice_syncer.privateSessionActivated.connect(
-            self.open_private_session
-        )
+
+        self.notice_syncer.privateMessagesReceived.connect(self.interactionlist.on_private_messages)
+        self.notice_syncer.privateMessagesReceived.connect(lambda _: self.set_unread_count())
+        self.notice_syncer.noticeCountChanged.connect(self.interactionlist.refresh_sessions)
+        self.notice_syncer.privateSessionActivated.connect(self.open_private_session)
 
         default_index = get_dict_value_treely(profile_mgr.local_config,
                                               ['other_settings', 'mw_default_page'],
@@ -1157,7 +1148,7 @@ class MainWindow(BaseQMainWindow, mainwindow.Ui_MainWindow):
 
         # 关闭websocket连接
         self.interactionlist.suspend_current_session(wait=False)
-        self.account_manager.shutdown_private_message_connection()
+        self.notice_syncer.stop_sync()
 
         # 退出主循环
         QApp_instance.quit()
@@ -1278,13 +1269,9 @@ class MainWindow(BaseQMainWindow, mainwindow.Ui_MainWindow):
             btn.setFont(other_font)
 
     def set_unread_count(self):
-        private_count = self.interactionlist.total_unread_count()
-        if self.notice_syncer.have_basic_unread_notice() or private_count:
+        if self.notice_syncer.have_basic_unread_notice():
+            total_count = self.notice_syncer.get_basic_unread_notice_count()
             self.pushButton_4.setStyleSheet('QPushButton{color: red;}')
-            total_count = (
-                self.notice_syncer.get_unread_notice_count(UnreadMessageType.TOTAL_COUNT)
-                + private_count
-            )
             self.pushButton_4.setText(f'消息 ({total_count})')
         else:
             self.pushButton_4.setStyleSheet('')
