@@ -8,8 +8,7 @@ import threading
 
 from publics import app_logger
 
-from publics.baidu_features.chats.structs.chatroom_data_parser import (
-    parse_message_content,
+from publics.baidu_features.chats.structs.models import (
     CHATROOM_INVALID_MSG_TYPES
 )
 from publics.baidu_features.chats.tieba_message_apis import (
@@ -17,7 +16,6 @@ from publics.baidu_features.chats.tieba_message_apis import (
     TiebaMessageClient
 )
 from publics.baidu_features.chats.network import tieba_message_protocol as protocol
-from publics.baidu_features.chats.structs.models import ChatMessage
 
 
 class ChatRoomSessionWorker:
@@ -106,18 +104,13 @@ class ChatRoomSessionWorker:
             return future
 
         async def load():
-            cloud_messages = await self._client.get_chatroom_msgs(
-                self.chatroom_id,
-                count=-abs(int(count)),
-                msgid_end=int(anchor_msg_id),
-            )
-            valid_messages = [
-                message
-                for message in cloud_messages.messages
-                if int(message.msg_type or 0) not in CHATROOM_INVALID_MSG_TYPES
-            ]
-            if valid_messages:
-                self._merge_messages(valid_messages)
+            cloud_messages = await self._client.get_chatroom_msgs(self.chatroom_id,
+                                                                  count=-abs(int(count)),
+                                                                  msgid_end=int(anchor_msg_id))
+            valid_messages = cloud_messages.messages
+
+            self._merge_messages(valid_messages)
+
             return {
                 'count': len(valid_messages),
                 'has_more': len(valid_messages) >= abs(int(count)),
@@ -270,6 +263,7 @@ class ChatRoomSessionWorker:
             ),
         )
         self.on_messages(messages)
+
 
 def _forward_future(source_future, target_future):
     try:

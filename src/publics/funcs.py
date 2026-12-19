@@ -18,7 +18,7 @@ import requests
 
 from PyQt5.QtCore import QPropertyAnimation, QEasingCurve
 from PyQt5.QtGui import QPixmap
-from PyQt5.QtWidgets import QListWidgetItem, QTableWidget, QListWidget, QLabel, QGraphicsOpacityEffect
+from PyQt5.QtWidgets import QListWidgetItem, QTableWidget, QListWidget, QLabel, QGraphicsOpacityEffect, QWidget
 
 import consts
 from publics import aes, profile_mgr, qt_window_mgr
@@ -118,7 +118,7 @@ def format_second(seconds):
     return minute + ':' + second
 
 
-def listWidget_get_visible_widgets(listWidget: QListWidget):
+def listWidget_get_visible_widgets(listWidget: QListWidget) -> list[QWidget]:
     """获取 QListWidget 中所有可见的 QWidget 条目"""
 
     # https://stackoverflow.com/questions/63724917/get-current-visible-qlistwidget-items

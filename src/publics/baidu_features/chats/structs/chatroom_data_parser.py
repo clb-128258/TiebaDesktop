@@ -6,8 +6,6 @@ import aiotieba
 
 from publics.baidu_features.chats.network import tieba_message_protocol as protocol
 
-CHATROOM_INVALID_MSG_TYPES = [101, 106]
-
 
 def json_value(value, default):
     if isinstance(value, (dict, list)):
@@ -98,6 +96,7 @@ def _collect_room_items(value):
             result.extend(_collect_room_items(item))
     return result
 
+
 def normalize_chatroom_room(raw, default_fid=0):
     """将群列表接口的多种返回结构归一化为会话列表使用的字段"""
     if not isinstance(raw, dict):
@@ -153,13 +152,14 @@ def normalize_chatroom_room(raw, default_fid=0):
         'name': display_name,
         'avatar': str(room_info.get('avatar') or raw.get('avatar') or ''),
         'last_message': str(msg_info.get('content') or ''),
-        'last_time': int(msg_info.get('msg_time',0)),
+        'last_time': int(msg_info.get('msg_time', 0)),
         'unread_count': int(room_info.get('unread_num')),
         'member_num': int(
             room_info.get('member_num', 0)
             or room_info.get('discuss_num', 0)
         ),
     }
+
 
 def parse_chat_subscription_list(content):
     from publics.baidu_features.chats.tieba_message_apis import RoomList

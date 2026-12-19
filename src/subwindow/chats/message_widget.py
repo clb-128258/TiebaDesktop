@@ -84,7 +84,11 @@ class ChatMessageWidget(base_ui.InsideWidgetBaseQWidget, message_item.Ui_Form):
         menu.exec(QCursor.pos())
 
     def load_images(self):
-        """滚动到视口后异步加载消息图片"""
+        """滚动到视口后异步加载消息图片，并更新消息状态文本"""
+
+        # 更新状态文本
+        self.update_message_status_text()
+
         if self._image_requested:
             return
 
@@ -98,17 +102,25 @@ class ChatMessageWidget(base_ui.InsideWidgetBaseQWidget, message_item.Ui_Form):
 
         self._image_requested = True
 
-    def update_read_status(self, is_read):
-        self.message.is_read = bool(is_read)
-        if (
-                self.message.session_type == ChatSessionType.PRIVATE
-                and self.message.direction == 'out'
-        ):
-            prefix = '对方已读 | ' if self.message.is_read else ''
-            self.label_3.setText(
-                f'{prefix}{timestamp_to_string(self.message.timestamp)}'
-            )
-            self.contentSizeChanged.emit()
+    def update_message_status_text(self):
+        extra_texts_prefix = []
+        extra_texts_suffix = []
+
+        if (self.message.session_type == ChatSessionType.PRIVATE
+                and self.message.is_read
+                and self.message.direction == 'out'):
+            extra_texts_prefix.append('对方已读')
+        if (self.message.session_type == ChatSessionType.CHATROOM and
+                self.message.origin_msg.from_client != ChatroomMessageFromType.Unknown):
+            client_name_index = {ChatroomMessageFromType.Ios: "iOS",
+                                 ChatroomMessageFromType.Android: "Android",
+                                 ChatroomMessageFromType.Unknown: "未知"}
+            extra_texts_suffix.append(f'来自 {client_name_index[self.message.origin_msg.from_client]} 客户端')
+
+        message_time_text = (f'{(" | ".join(extra_texts_prefix) + " | ") if extra_texts_prefix else ""}'
+                             f'{timestamp_to_string(self.message.timestamp)}'
+                             f'{(" | " + " | ".join(extra_texts_suffix)) if extra_texts_suffix else ""}')
+        self.label_3.setText(message_time_text)
 
     def init_message_elements(self):
         # 昵称显示
@@ -126,23 +138,7 @@ class ChatMessageWidget(base_ui.InsideWidgetBaseQWidget, message_item.Ui_Form):
         )
 
         # 消息注释字符，包括时间等
-        extra_texts_prefix = []
-        extra_texts_suffix = []
-        if (self.message.session_type == ChatSessionType.PRIVATE
-                and self.message.is_read
-                and self.message.direction == 'out'):
-            extra_texts_prefix.append('对方已读')
-        if (self.message.session_type == ChatSessionType.CHATROOM and
-                self.message.origin_msg.from_client != ChatroomMessageFromType.Unknown):
-            client_name_index = {ChatroomMessageFromType.Ios: "iOS",
-                                 ChatroomMessageFromType.Android: "Android",
-                                 ChatroomMessageFromType.Unknown: "未知"}
-            extra_texts_suffix.append(f'来自 {client_name_index[self.message.origin_msg.from_client]} 客户端')
-
-        message_time_text = (f'{(" | ".join(extra_texts_prefix) + " | ") if extra_texts_prefix else ""}'
-                             f'{timestamp_to_string(self.message.timestamp)}'
-                             f'{(" | " + " | ".join(extra_texts_suffix)) if extra_texts_suffix else ""}')
-        self.label_3.setText(message_time_text)
+        self.update_message_status_text()
         self.label_3.setAlignment(
             Qt.AlignCenter
             if self.message.is_system

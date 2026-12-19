@@ -3,9 +3,12 @@
 """
 import secrets
 from dataclasses import dataclass, field, asdict
-from typing import List
+from typing import List, Union
+
+from publics import account_mgr
 
 from publics.baidu_features.chats.structs.chatroom_data_parser import *
+from publics.baidu_features.chats.structs.models import CHATROOM_INVALID_MSG_TYPES
 from publics.baidu_features.chats.structs import models
 
 
@@ -17,41 +20,216 @@ class WsMessageUser:
 
 
 @dataclass
+class WsMessageRichContent:
+    """
+    私信消息富媒体内容
+
+    Attributes:
+        msg_type (int): 消息类型
+
+        image_type (int): 图片类型
+        picture_id (int): 百度图床id
+
+        small_image_width (int): 小图宽度
+        small_image_height (int): 小图高度
+        small_image_url (str): 小图链接
+
+        big_image_width (int): 大图宽度
+        big_image_height (int): 大图高度
+        big_image_url (str): 大图链接
+
+        share_thread_id (int): 转发的贴子id
+        share_forum_id (int): 转发的吧id
+
+        voice_type (int): 语音类型
+        voice_during_time (int): 语音时长秒数
+        voice_is_uploaded (bool): 语音是否已上传完成
+        voice_md5 (str): 语音md5
+
+        origin_content (Union[str, dict, list]): 原始数据内容
+    """
+    msg_type: int = 0
+
+    image_type: int = 0
+    picture_id: int = 0
+
+    small_image_width: int = 0
+    small_image_height: int = 0
+    small_image_url: str = ''
+
+    big_image_width: int = 0
+    big_image_height: int = 0
+    big_image_url: str = ''
+
+    share_thread_id: int = 0
+    share_forum_id: int = 0
+
+    voice_type: int = 0
+    voice_during_time: int = 0
+    voice_is_uploaded: bool = False
+    voice_md5: str = ''
+
+    origin_content: Union[str, dict, list] = None
+
+    @classmethod
+    def from_content_json(cls, content, msg_type):
+        json_data = json_value(content, {})
+
+        if msg_type == models.PrivateMessageType.Image:
+            json_data = json_data[0]
+
+            image_type = int(json_data.get('type', 0))
+            picture_id = int(json_data.get('picId', 0))
+
+            small_image_width = int(json_data.get('bsize', '0,0').split(',')[0])
+            small_image_height = int(json_data.get('bsize', '0,0').split(',')[1])
+            small_image_url = str(json_data.get('src', ''))
+
+            big_image_width = int(json_data.get('big_size', '0,0').split(',')[0])
+            big_image_height = int(json_data.get('big_size', '0,0').split(',')[1])
+            big_image_url = str(json_data.get('big_src', ''))
+
+            return cls(msg_type,
+                       image_type,
+                       picture_id,
+                       small_image_width, small_image_height, small_image_url,
+                       big_image_width, big_image_height, big_image_url,
+                       origin_content=json_data)
+        elif msg_type == models.PrivateMessageType.Voice:
+            json_data = json_data[0]
+
+            voice_type = int(json_data.get('type', 0))
+            voice_during_time = int(json_data.get('during_time', 0))
+            voice_is_uploaded = bool(json_data.get('isUploaded', 0))
+            voice_md5 = str(json_data.get('voice_md5', 0))
+
+            return cls(msg_type,
+                       voice_type=voice_type,
+                       voice_during_time=voice_during_time,
+                       voice_is_uploaded=voice_is_uploaded,
+                       voice_md5=voice_md5,
+                       origin_content=json_data)
+        elif msg_type == models.PrivateMessageType.ThreadShare:
+            share_thread_id = int(json_data.get('tid', 0))
+            return cls(msg_type, share_thread_id=share_thread_id, origin_content=json_data)
+        elif msg_type == models.PrivateMessageType.ForumShare:
+            share_forum_id = int(json_data.get('fid', 0))
+            return cls(msg_type, share_forum_id=share_forum_id, origin_content=json_data)
+        else:
+            return cls(msg_type=msg_type, origin_content=content)
+
+
+@dataclass
 class WsMessage:
     """私信消息"""
     msg_id: int = 0
+    group_id: int = 0
     msg_type: int = 0
-    text: str = ''
+    _peer_user_id: int = 0
+
+    content: str = ''
+    rich_content: WsMessageRichContent = None
+
     user: WsMessageUser = field(default_factory=WsMessageUser)
+
     create_time: int = 0
+    is_read: bool = False
+
+    def get_peer_user_id(self):
+        if not self._peer_user_id:
+            from publics.baidu_features.chats.storage import ChatStore
+
+            account = account_mgr.GlobalAccountContainer.get_current_account()
+            chat_store = ChatStore(account.uid)
+
+            peer_info = chat_store.get_group_peer(self.group_id) or {}
+            self._peer_user_id = int(peer_info.get('peer_user_id', 0))
+
+            chat_store.close()
+
+        return self._peer_user_id
+
+    @property
+    def text(self):
+        if self.msg_type in (models.PrivateMessageType.Text,
+                             models.PrivateMessageType.FollowEachOtherNotice):
+            return self.content
+        else:
+            return models.PrivateMsgTypeStringMap.get(self.msg_type, '[不支持的消息]')
 
     @classmethod
-    def from_dict(cls, data):
+    def from_dict(cls, data, parent_group_id):
         return cls(
             int(data.get('msg_id', 0)),
+            int(parent_group_id),
             int(data.get('msg_type', 0)),
-            str(data.get('text', '') or ''),
-            WsMessageUser(
+            data.get('text', ''),
+            rich_content=WsMessageRichContent.from_content_json(data.get('text', ''), int(data.get('msg_type', 0))),
+            user=WsMessageUser(
                 int(data.get('user', {}).get('user_id', 0)),
-                str(data.get('user', {}).get('user_name', '') or ''),
-                str(data.get('user', {}).get('portrait', '') or ''),
+                str(data.get('user', {}).get('user_name', '')),
+                str(data.get('user', {}).get('portrait', '')),
             ),
-            int(data.get('create_time', 0)),
+            create_time=int(data.get('create_time', 0)),
         )
 
     @classmethod
-    def from_proto(cls, data):
+    def from_proto(cls, data, parent_group_id):
         return cls(
             int(data.msg_id),
+            int(parent_group_id),
             int(data.msg_type),
             data.text,
-            WsMessageUser(
+            rich_content=WsMessageRichContent.from_content_json(data.text, int(data.msg_id)),
+            user=WsMessageUser(
                 int(data.user.user_id),
                 data.user.user_name,
                 data.user.portrait.split('?', 1)[0],
             ),
-            int(data.create_time),
+            create_time=int(data.create_time),
         )
+
+    @classmethod
+    def from_sqlite_storage(cls, data):
+        return cls(
+            int(data['msg_id']),
+            int(data['group_id']),
+            int(data['msg_type']),
+            _peer_user_id=int(data['peer_user_id']),
+            content=data['text'],
+            rich_content=WsMessageRichContent.from_content_json(data['text'], int(data['msg_type'])),
+            user=WsMessageUser(
+                int(data['sender_id']),
+                str(data['sender_name']),
+                str(data['sender_portrait']),
+            ),
+            create_time=int(data['create_time']),
+            is_read=bool(data['is_read'])
+        )
+
+    def to_normal_msg(self):
+        normal_msg = models.ChatMessage(
+            session_type=models.ChatSessionType.PRIVATE,
+            session_key=f'private:{self.get_peer_user_id()}',
+            message_id=self.msg_id,
+            sender_id=self.user.user_id,
+            sender_name=self.user.user_name,
+            sender_portrait=self.user.portrait,
+            msg_type=self.msg_type,
+            text=self.text,
+            timestamp=self.create_time,
+            payload=json_value(self.content, {}),
+            is_read=self.is_read,
+            origin_msg=self
+        )
+
+        if self.msg_type == models.PrivateMessageType.Image:
+            normal_msg.image_width = self.rich_content.big_image_width
+            normal_msg.image_height = self.rich_content.big_image_height
+            normal_msg.image_urls = [self.rich_content.big_image_url]
+            normal_msg.image_thumbnail_urls = [self.rich_content.small_image_url]
+
+        return normal_msg
 
 
 @dataclass
@@ -61,19 +239,11 @@ class WsMsgGroup:
     messages: List[WsMessage] = field(default_factory=list)
 
     @classmethod
-    def from_dict(cls, data):
-        return cls(
-            int(data.get('group_id', 0)),
-            int(data.get('group_type', 0)),
-            [WsMessage.from_dict(item) for item in data.get('messages', [])],
-        )
-
-    @classmethod
     def from_group_proto(cls, data):
         return cls(
             int(data.info.group_id),
             int(data.info.group_type),
-            [WsMessage.from_proto(item) for item in data.messages],
+            [WsMessage.from_proto(item, int(data.info.group_id)) for item in data.messages],
         )
 
     @classmethod
@@ -81,7 +251,7 @@ class WsMsgGroup:
         return cls(
             int(data.group_id),
             int(data.group_type),
-            [WsMessage.from_proto(item) for item in data.messages],
+            [WsMessage.from_proto(item, int(data.info.group_id)) for item in data.messages],
         )
 
 

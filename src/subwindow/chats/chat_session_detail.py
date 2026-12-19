@@ -1,15 +1,12 @@
-"""统一私信、吧群和互动消息会话详情。"""
-import math
-
-from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QIcon, QTextDocument
+"""统一私信、吧群和互动消息会话详情"""
+from PyQt5.QtCore import QEvent, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import (
     QAction,
     QHBoxLayout,
     QLabel,
     QLayout,
     QListWidgetItem,
-    QSizePolicy,
     QWidget,
 )
 
@@ -21,6 +18,7 @@ from publics.funcs import (
     get_exception_string,
     show_label_pixmap_with_animation,
     start_background_thread,
+    listWidget_get_visible_widgets,
 )
 
 from ui import chat_session_detail
@@ -33,7 +31,57 @@ from publics.baidu_features.chats.storage import ChatStore
 from subwindow.chats.message_widget import ChatMessageWidget
 
 
-class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_Form, base_ui.BackgroundImageManager):
+class InteractionItemContainer(QWidget):
+    contentSizeChanged = pyqtSignal()
+
+    def __init__(self, content, parent=None):
+        super().__init__(parent)
+        self.content = content
+        self.left_spacer = QWidget(self)
+        self.right_spacer = QWidget(self)
+        self.layout_box = QHBoxLayout(self)
+        self.layout_box.setContentsMargins(0, 0, 0, 0)
+        self.layout_box.setSpacing(0)
+        self.layout_box.addWidget(self.left_spacer)
+        self.layout_box.addWidget(content)
+        self.layout_box.addWidget(self.right_spacer)
+
+        self._size_timer = QTimer(self)
+        self._size_timer.setSingleShot(True)
+        self._size_timer.timeout.connect(self.contentSizeChanged.emit)
+        self._watch_content(content)
+        for child in content.findChildren(QWidget):
+            self._watch_content(child)
+
+    def _watch_content(self, widget):
+        widget.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Resize:
+            if not self._size_timer.isActive():
+                self._size_timer.start(0)
+        return super().eventFilter(watched, event)
+
+    def set_content_widths(self, total_width, content_width, side_width):
+        self.setFixedWidth(total_width)
+        self.left_spacer.setFixedWidth(side_width)
+        self.right_spacer.setFixedWidth(side_width)
+        self.content.setFixedWidth(content_width)
+        self.layout_box.invalidate()
+        self.layout_box.activate()
+
+    def load_images(self):
+        if hasattr(self.content, 'load_images'):
+            self.content.load_images()
+
+    def reset_theme(self):
+        if hasattr(self.content, 'reset_theme'):
+            self.content.reset_theme()
+
+
+class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget,
+                        chat_session_detail.Ui_Form,
+                        base_ui.BackgroundImageManager):
     """
     聊天会话详情页
     可承载全部会话类型
@@ -108,13 +156,13 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         )
         self.listWidget.verticalScrollBar().setSingleStep(30)
         self.listWidget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.listWidget.verticalScrollBar().valueChanged.connect(self._load_visible_images)
+        self.listWidget.verticalScrollBar().valueChanged.connect(self._on_list_viewport_changed)
         self.listWidget.verticalScrollBar().valueChanged.connect(self._on_message_scroll)
 
         self._resize_layout_timer = QTimer(self)
         self._resize_layout_timer.setSingleShot(True)
         self._resize_layout_timer.setInterval(50)
-        self._resize_layout_timer.timeout.connect(self._load_visible_images)
+        self._resize_layout_timer.timeout.connect(self._on_list_viewport_changed)
 
         self.portrait_image = qt_image.MultipleImage()
         self.portrait_image.currentPixmapChanged.connect(
@@ -327,23 +375,26 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
 
     def _load_private_messages(self, session):
         self._ensure_store()
-        messages, self._private_has_more, self._private_cursor = (
-            self._store.get_messages_page(session.target_id)
-        )
-        self._private_messages = messages
-        if not messages:
+
+        (self._private_messages,
+         self._private_has_more,
+         self._private_cursor) = self._store.get_messages_page(session.target_id)
+
+        if not self._private_messages:
             self._add_placeholder('暂无聊天记录')
         else:
-            self._render_chat_messages(messages, show_sender=False)
+            self._render_chat_messages(self._private_messages, show_sender=False)
             QTimer.singleShot(200, self._enable_private_scroll)
-        if self.private_message_syncer is not None:
+
+        # 标记消息为已读
+        if self.private_message_syncer:
             self.private_message_syncer.mark_private_session_read(session.target_id)
+
         self.sessionChanged.emit(session)
 
     def _ensure_store(self):
-        if self._store is None:
-            uid = self.account.uid if self.account is not None else 0
-            self._store = ChatStore(uid)
+        if not self._store:
+            self._store = ChatStore(self.account.uid)
 
     def _start_interaction_load(self, load_version, load_more):
         if not self.bduss or not self.stoken:
@@ -460,7 +511,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
             self.listWidget.scrollToTop()
 
         QTimer.singleShot(180, self._enable_interaction_scroll)
-        QTimer.singleShot(0, self._load_visible_images)
+        QTimer.singleShot(0, self._on_list_viewport_changed)
 
     def _enable_interaction_scroll(self):
         if (
@@ -559,7 +610,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
             lambda: self._restore_private_scroll(old_value, old_height),
         )
         QTimer.singleShot(180, self._finish_private_page_load)
-        QTimer.singleShot(0, self._load_visible_images)
+        QTimer.singleShot(0, self._on_list_viewport_changed)
 
     def _restore_private_scroll(self, old_value, old_height):
         if self.current_session is None or not self.current_session.is_private:
@@ -684,67 +735,16 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
                 False,
             )
 
-        self._enable_wrapped_layout(item_widget)
-        container = QWidget()
-        layout = QHBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        item_widget.setMaximumWidth(760)
-        layout.addStretch(1)
-        layout.addWidget(item_widget, 8)
-        layout.addStretch(1)
-
+        container = InteractionItemContainer(item_widget, self.listWidget)
         item = QListWidgetItem()
-        item.setData(Qt.UserRole + 1, item_widget)
         self.listWidget.addItem(item)
         self.listWidget.setItemWidget(item, container)
-        self._adjust_message_item_height(item)
-        QTimer.singleShot(
-            0,
-            lambda current_item=item: self._force_adjust_interaction_item(current_item),
-        )
-        for image_name in ('left_image', 'portrait_image'):
-            image_loader = getattr(item_widget, image_name, None)
-            if image_loader is not None:
-                image_loader.currentPixmapChanged.connect(
-                    lambda _pixmap, current_item=item: QTimer.singleShot(
-                        0,
-                        lambda: self._force_adjust_interaction_item(current_item),
-                    )
-                )
-
-    def _force_adjust_interaction_item(self, item):
-        if not self._is_live_list_item(item):
-            return
-        inner_widget = item.data(Qt.UserRole + 1)
-        if isinstance(inner_widget, QWidget):
-            inner_widget._layout_width = None
-            layout = inner_widget.layout()
-            if layout is not None:
-                layout.invalidate()
-            inner_widget.adjustSize()
-        self._adjust_message_item_height(item)
-
-    def _enable_wrapped_layout(self, widget):
-        for name in ('label_6', 'label_10'):
-            label = getattr(widget, name, None)
-            if label is None:
-                continue
-            label.setWordWrap(True)
-            label.setMaximumHeight(16777215)
-            label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-            policy = label.sizePolicy()
-            policy.setHeightForWidth(True)
-            policy.setHorizontalPolicy(QSizePolicy.Expanding)
-            policy.setVerticalPolicy(QSizePolicy.Fixed)
-            label.setSizePolicy(policy)
-
-        image_label = getattr(widget, 'label_2', None)
-        horizontal_layout = getattr(widget, 'horizontalLayout', None)
-        if image_label is not None and horizontal_layout is not None:
-            horizontal_layout.setAlignment(
-                image_label,
-                Qt.AlignLeft | Qt.AlignTop,
+        container.contentSizeChanged.connect(
+            lambda current_item=item: self._adjust_message_item_height(
+                current_item
             )
+        )
+        self._adjust_message_item_height(item)
 
     def _start_chatroom_worker(self, session, load_version):
         self.loading_widget.show()
@@ -860,7 +860,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
                 )
 
         self._refresh_message_list_layout()
-        QTimer.singleShot(10, self._load_visible_images)
+        QTimer.singleShot(10, self._on_list_viewport_changed)
         if self.current_session is not None and messages:
             last = messages[-1]
             self.current_session.subtitle = last.text
@@ -1068,7 +1068,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         self._refresh_message_list_layout()
         self.listWidget.scrollToBottom()
 
-        QTimer.singleShot(10, self._load_visible_images)
+        QTimer.singleShot(10, self._on_list_viewport_changed)
 
     def _clear_message_widgets(self):
         scrollbar = self.listWidget.verticalScrollBar()
@@ -1095,51 +1095,53 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
     def _adjust_message_item_height(self, item):
         if not self._is_live_list_item(item):
             return
-        width = max(80, self.listWidget.viewport().width())
+        item_rect = self.listWidget.visualItemRect(item)
+        width = max(
+            80,
+            item_rect.width() or self.listWidget.viewport().width(),
+        )
         list_item_widget = self.listWidget.itemWidget(item)
         if list_item_widget is None:
             return
-        inner_widget = list_item_widget
-        if not isinstance(list_item_widget, ChatMessageWidget):
-            stored_widget = item.data(Qt.UserRole + 1)
-            if isinstance(stored_widget, QWidget):
-                inner_widget = stored_widget
-        if list_item_widget is not inner_widget:
+
+        if isinstance(list_item_widget, ChatMessageWidget):
             list_item_widget.setFixedWidth(width)
-        if isinstance(inner_widget, ChatMessageWidget):
-            inner_widget.setFixedWidth(width)
-            height = inner_widget.preferred_height(width)
-        elif isinstance(inner_widget, QWidget):
-            inner_width = max(140, min(760, width - 24))
-            if (
-                    getattr(inner_widget, '_layout_width', None) == inner_width
-                    and hasattr(inner_widget, '_layout_height')
-            ):
-                inner_widget.setFixedHeight(inner_widget._layout_height)
-                item.setSizeHint(QSize(
-                    width,
-                    inner_widget._layout_height + 4,
-                ))
-                return
-            inner_widget.setFixedWidth(inner_width)
-            inner_widget.setMinimumHeight(0)
-            inner_widget.setMaximumHeight(16777215)
-            self._resize_interaction_labels(inner_widget, inner_width)
-            self._activate_interaction_layouts(inner_widget)
-            inner_widget.adjustSize()
-            height = inner_widget.sizeHint().height()
-            layout = inner_widget.layout()
-            if layout is not None:
-                height_for_width = layout.heightForWidth(inner_width)
-                if height_for_width > 0:
-                    height = max(height, height_for_width)
-            height = max(50, height)
-            inner_widget._layout_width = inner_width
-            inner_widget._layout_height = height
-            inner_widget.setFixedHeight(height)
+            height = list_item_widget.preferred_height(width)
+        elif isinstance(list_item_widget, InteractionItemContainer):
+            height = self._resize_interaction_container(
+                list_item_widget,
+                width,
+            )
         else:
-            height = max(50, item.sizeHint().height())
+            list_item_widget.setFixedWidth(width)
+            height = max(50, list_item_widget.sizeHint().height())
+
         item.setSizeHint(QSize(width, max(50, height + 4)))
+
+    def _resize_interaction_container(self, container, width):
+        content = container.content
+        content_width = min(760, max(140, int(width * 0.72)))
+        content_width = min(width, content_width)
+        if (width - content_width) % 2:
+            content_width -= 1
+        side_width = max(0, (width - content_width) // 2)
+
+        container.set_content_widths(width, content_width, side_width)
+        content.setMinimumHeight(0)
+        content.setMaximumHeight(16777215)
+        self._resize_interaction_labels(content, content_width)
+        self._activate_interaction_layouts(content)
+        content.adjustSize()
+
+        height = max(50, content.sizeHint().height())
+        layout = content.layout()
+        if layout is not None:
+            height_for_width = layout.heightForWidth(content_width)
+            if height_for_width > 0:
+                height = max(height, height_for_width)
+        content.setFixedHeight(height)
+        container.setFixedHeight(height)
+        return height
 
     def _is_live_list_item(self, item):
         if item is None:
@@ -1179,25 +1181,17 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
 
     def _set_interaction_label_height(self, label, width, minimum=18):
         width = max(40, width)
+        label.setWordWrap(True)
+        label.setAlignment(label.alignment() | Qt.AlignTop)
         label.setMinimumHeight(0)
         label.setMaximumHeight(16777215)
-        document_height = self._document_height(label, width)
-        layout_height = label.heightForWidth(width)
-        height = max(minimum, document_height, layout_height)
+        label.setFixedWidth(width)
+        height = max(
+            minimum,
+            label.heightForWidth(width),
+            label.sizeHint().height(),
+        )
         label.setFixedHeight(height)
-
-    @staticmethod
-    def _document_height(label, width):
-        document = QTextDocument()
-        document.setDocumentMargin(0)
-        document.setDefaultFont(label.font())
-        text = label.text()
-        if Qt.mightBeRichText(text):
-            document.setHtml(text)
-        else:
-            document.setPlainText(text)
-        document.setTextWidth(max(40, width))
-        return max(18, int(math.ceil(document.size().height())) + 6)
 
     def _add_placeholder(self, text):
         label = QLabel(text)
@@ -1215,7 +1209,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
             self.portrait_image.destroyImage()
             self.portrait_image.setImageInfo(
                 qt_image.ImageLoadSource.TiebaPortrait,
-                session.avatar.split('?', 1)[0],
+                session.avatar,
                 qt_image.ImageCoverType.RoundCover,
                 image_size,
             )
@@ -1234,24 +1228,12 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
             pixmap = qt_image.get_pixmap_icon_from_file(f'ui/{category}me.png', image_size[0])
             self.label.setPixmap(pixmap)
 
-    def _load_visible_images(self):
-        rect = self.listWidget.viewport().contentsRect()
-        start = self.listWidget.indexAt(rect.topLeft())
-        end = self.listWidget.indexAt(rect.bottomLeft())
-        if not start.isValid():
-            return
-        if not end.isValid():
-            end = self.listWidget.model().index(self.listWidget.count() - 1)
-        for row in range(start.row(), end.row() + 1):
-            item = self.listWidget.item(row)
+    def _on_list_viewport_changed(self):
+        widgets=listWidget_get_visible_widgets(self.listWidget)
+        for widget in widgets:
+            item = self.listWidget.item(self.listWidget.indexAt(widget.pos()).row())
             self._adjust_message_item_height(item)
-            widget = self.listWidget.itemWidget(item)
-            if hasattr(widget, 'load_images'):
-                widget.load_images()
-            elif widget is not None:
-                for child in widget.findChildren(QWidget):
-                    if hasattr(child, 'load_images'):
-                        child.load_images()
+            widget.load_images()
 
     def _update_send_button(self):
         has_text = bool(self.textEdit.toPlainText().strip())
@@ -1312,14 +1294,14 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
         ):
             return
 
-        latest, has_more, cursor = self._store.get_messages_page(
-            self.current_session.target_id
-        )
+        latest, has_more, cursor = self._store.get_messages_page(self.current_session.target_id)
         was_empty = not self._private_messages
+
         if was_empty:
             self._private_has_more = has_more
             self._private_cursor = cursor
             self._clear_message_widgets()
+
         existing = {
             self._message_key(message): message
             for message in self._private_messages
@@ -1343,9 +1325,8 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
                     continue
                 widget = self.listWidget.itemWidget(item)
                 if isinstance(widget, ChatMessageWidget):
-                    widget.update_read_status(
-                        incoming_by_key[item.data(Qt.UserRole)].is_read
-                    )
+                    widget.message.is_read=incoming_by_key[item.data(Qt.UserRole)].is_read
+                    widget.update_message_status_text()
 
         new_messages = [
             message for message in latest
@@ -1389,7 +1370,7 @@ class ChatSessionDetail(base_ui.InsideWidgetBaseQWidget, chat_session_detail.Ui_
                     self.listWidget.setUpdatesEnabled(True)
                     self._refresh_message_list_layout()
                 self.listWidget.scrollToBottom()
-                QTimer.singleShot(0, self._load_visible_images)
+                QTimer.singleShot(0, self._on_list_viewport_changed)
                 if was_empty:
                     QTimer.singleShot(200, self._enable_private_scroll)
         if self.private_message_syncer is not None:

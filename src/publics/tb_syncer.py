@@ -13,9 +13,12 @@ from PyQt5.QtGui import QImage
 from PyQt5.QtCore import QObject, pyqtSignal
 
 import consts
+
 from publics import request_mgr, toasting, profile_mgr, qt_image, account_mgr
 from publics.funcs import start_background_thread, system_has_network, open_url_in_browser, cut_string, \
     large_num_to_string, make_thread_content
+from publics.baidu_features.chats.private_message_service import PrivateMessageManager
+
 import publics.app_logger as logging
 
 
@@ -209,9 +212,6 @@ class TiebaMsgSyncer(QObject):
         self.event_queue = queue.Queue()
         self.sync_thread = None
 
-        from publics.baidu_features.chats.private_message_manager import (
-            PrivateMessageManager,
-        )
         self.private_message_manager = PrivateMessageManager(
             self.privateMessagesReceived.emit
         )
@@ -277,7 +277,7 @@ class TiebaMsgSyncer(QObject):
         """获取未读的点赞、回复、@、私信通知数"""
         return (self.get_unread_notice_count(UnreadMessageType.AGREE) +
                 self.get_unread_notice_count(UnreadMessageType.AT) +
-                self.get_unread_notice_count(UnreadMessageType.REPLY)+
+                self.get_unread_notice_count(UnreadMessageType.REPLY) +
                 self.get_unread_notice_count(UnreadMessageType.PRIVATE))
 
     def get_unread_notice_count(self, msg_type):
@@ -375,8 +375,9 @@ class TiebaMsgSyncer(QObject):
             text = cut_string(latest.text or '[新消息]', 80)
             icon_path = ''
             if latest.sender_portrait:
+                # tb.himg.baidu.com 不支持 HTTPS
                 link = (
-                        'https://tb.himg.baidu.com/sys/portraith/item/'
+                        'http://tb.himg.baidu.com/sys/portraith/item/'
                         + latest.sender_portrait.split('?', 1)[0]
                 )
                 try:
@@ -400,7 +401,6 @@ class TiebaMsgSyncer(QObject):
                 ],
                 callback=lambda uid=peer_id: self.privateSessionActivated.emit(uid),
                 group='tiebaPrivateMsg',
-                lowerText='贴吧私信',
             )
 
     def get_interactMsgAlter(self):

@@ -1,5 +1,5 @@
 """
-聊天会话数据模型
+聊天会话数据模型、枚举、常量等
 """
 import enum
 import strenum
@@ -7,6 +7,9 @@ from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List
 
 from publics import account_mgr
+
+CHATROOM_INVALID_MSG_TYPES = [101, 106]
+PRIVATE_INVALID_MSG_TYPES = [31]
 
 
 class ChatSessionType(str, enum.Enum):
@@ -31,6 +34,40 @@ class ChatroomMessageFromType(strenum.StrEnum):
     Android = 'android'
 
     Unknown = 'Unknown'
+
+    @classmethod
+    def _missing_(cls, value):
+        return cls.Unknown
+
+
+class PrivateMessageType(enum.IntEnum):
+    """
+    私信消息类型
+
+    Attributes:
+        Text: 纯文本消息
+        Image: 图片消息
+        Voice: 语音消息
+
+        ThreadShare: 转发贴子
+        ForumShare: 转发吧
+
+        CloudControlRecall: 云控撤回消息，官方客户端接收到此类消息会自动撤回 msg_id 的消息
+        FollowEachOtherNotice: 互相关注后的打招呼消息
+
+        Unknown: 未知类型
+    """
+    Text = 1
+    Image = 2
+    Voice = 3
+
+    ThreadShare = 32
+    ForumShare = 33
+
+    CloudControlRecall = 31
+    FollowEachOtherNotice = 30
+
+    Unknown = 0
 
     @classmethod
     def _missing_(cls, value):
@@ -226,4 +263,12 @@ ChatroomMsgTypeStringMap = {
     ChatroomMessageType.MemeImage: '[表情]',
     ChatroomMessageType.Voice: '[语音]',
     ChatroomMessageType.ThreadShare: '[分享贴子]',
+}
+
+PrivateMsgTypeStringMap = {
+    PrivateMessageType.Text: '[文本]',
+    PrivateMessageType.Image: '[图片]',
+    PrivateMessageType.Voice: '[语音]',
+    PrivateMessageType.ThreadShare: '[分享贴子]',
+    PrivateMessageType.ForumShare: '[分享吧]',
 }

@@ -79,12 +79,6 @@ class UserInteractionsList(base_ui.InsideWidgetBaseQWidget, reply_at_me_page.Ui_
         self._pending_open_session_key = None
         self.detail = None
 
-        self.listWidget.setStyleSheet(
-            'QListWidget{outline:0px;background-color:transparent;}'
-            'QListWidget::item{background-color:transparent;border-radius:6px;}'
-            'QListWidget::item:hover{background-color:rgba(127,127,127,30);}'
-            'QListWidget::item:selected{background-color:rgba(79,131,204,45);}'
-        )
         self.listWidget.verticalScrollBar().setSingleStep(15)
         self.listWidget.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.listWidget.itemClicked.connect(self._on_session_clicked)
@@ -92,15 +86,7 @@ class UserInteractionsList(base_ui.InsideWidgetBaseQWidget, reply_at_me_page.Ui_
         self.listWidget.setContextMenuPolicy(Qt.CustomContextMenu)
         self.listWidget.customContextMenuRequested.connect(self._show_list_menu)
 
-        self.detail_layout = QVBoxLayout(self.sessionDetailWidget)
-        self.detail_layout.setContentsMargins(12, 0, 0, 0)
-        self.empty_placeholder = QLabel('选择一个会话以开始聊天')
-        self.empty_placeholder.setAlignment(Qt.AlignCenter)
-        self.empty_placeholder.setSizePolicy(
-            QSizePolicy.Expanding,
-            QSizePolicy.Expanding,
-        )
-        self.detail_layout.addWidget(self.empty_placeholder)
+        self.init_detail_layout()
 
         self._roomsLoaded.connect(self.show_room_selector)
         self._roomsLoadFailed.connect(self._on_rooms_load_failed)
@@ -167,15 +153,30 @@ class UserInteractionsList(base_ui.InsideWidgetBaseQWidget, reply_at_me_page.Ui_
 
     def reset_theme(self):
         super().reset_theme()
-        self.empty_placeholder.setStyleSheet(
-            'QLabel{color:grey;font-size:20px;}'
-        )
+
         if self.detail is not None:
             self.detail.reset_theme()
+
         for row in range(self.listWidget.count()):
             widget = self.listWidget.itemWidget(self.listWidget.item(row))
             if widget is not None:
                 widget.reset_theme()
+
+    def init_detail_layout(self):
+        self.detail_layout = QVBoxLayout(self.sessionDetailWidget)
+        self.detail_layout.setContentsMargins(12, 0, 0, 0)
+
+        self.empty_placeholder = QLabel('选择一个会话以开始聊天')
+        self.empty_placeholder.setAlignment(Qt.AlignCenter)
+        self.empty_placeholder.setSizePolicy(
+            QSizePolicy.Expanding,
+            QSizePolicy.Expanding,
+        )
+        self.empty_placeholder.setStyleSheet(
+            'QLabel{color:grey;font-size:20px;}'
+        )
+
+        self.detail_layout.addWidget(self.empty_placeholder)
 
     def refresh_list(self):
         self.refresh_sessions(reload_detail=True)

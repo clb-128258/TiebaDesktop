@@ -13,7 +13,7 @@ from publics.baidu_features.chats.structs.models import ChatSessionType
 class UserChatSessionItem(base_ui.InsideWidgetBaseQWidget, user_chat_session_item.Ui_Form):
     """
     会话用户条目
-    显示昵称、最近消息与未读数。
+    显示昵称、最近消息与未读数
     """
 
     def __init__(self, session):
@@ -39,12 +39,12 @@ class UserChatSessionItem(base_ui.InsideWidgetBaseQWidget, user_chat_session_ite
             self.label_3.clear()
             self.label_3.hide()
         else:
-            self.label_3.setText(cut_string(session.subtitle or '暂无消息', 15))
+            self.label_3.setText(cut_string(session.subtitle.replace('\n', ' ') or '暂无消息', 15))
             self.label_3.setToolTip(session.subtitle or '')
             self.label_3.show()
 
         if session.unread_count > 0:
-            self.label_4.setText('99+' if session.unread_count > 99 else str(session.unread_count))
+            self.label_4.setText('999+' if session.unread_count > 999 else str(session.unread_count))
             self.label_4.show()
         else:
             self.label_4.hide()

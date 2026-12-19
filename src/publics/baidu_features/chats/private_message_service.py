@@ -13,12 +13,14 @@ from publics.baidu_features.chats.network.tieba_message_protocol import (
     MSG_TYPE_READED,
 )
 
-from publics.baidu_features.chats.structs.models import ChatMessage, ChatSessionType
+from publics.baidu_features.chats.structs.models import ChatMessage, ChatSessionType, PRIVATE_INVALID_MSG_TYPES
 from publics.baidu_features.chats.structs.chatroom_data_parser import json_value
 
 
 class PrivateMessageService:
-    """在独立事件循环线程中维护单个账号的私信 WebSocket"""
+    """
+    私信 WebSocket 连接服务
+    """
 
     PERIODIC_SYNC_INTERVAL = 360
 
@@ -206,6 +208,7 @@ class PrivateMessageService:
 
         tasks = (notification_task, message_task)
         try:
+            # 等待ws推送
             done, _ = await asyncio.wait(
                 tasks,
                 timeout=self.PERIODIC_SYNC_INTERVAL,
@@ -233,6 +236,7 @@ class PrivateMessageService:
         ))
         if not group_ids:
             return
+
         groups = await self._client.get_group_msg(
             group_ids,
             get_type=1,
@@ -300,7 +304,7 @@ class PrivateMessageService:
 
             for message in group.messages:
                 if message.msg_type == MSG_TYPE_READED:
-                    content = json_value(message.text, {})
+                    content = json_value(message.content, {})
                     if content.get('eventId') == 22001:
                         read_msg_id = int(
                             content.get('eventParam', {}).get('readMsgId', 0)
@@ -315,34 +319,13 @@ class PrivateMessageService:
                     continue
                 if not peer_user_id:
                     continue
+                if message.msg_type in PRIVATE_INVALID_MSG_TYPES:
+                    continue
 
                 sender_id = int(message.user.user_id)
                 direction = 'out' if sender_id == self._client.user_id else 'in'
-                sender_name = (
-                    self._client.user_name
-                    if direction == 'out'
-                    else message.user.user_name
-                )
-                sender_portrait = (
-                    self._client.portrait
-                    if direction == 'out'
-                    else message.user.portrait
-                )
-                chat_message = ChatMessage(
-                    session_type=ChatSessionType.PRIVATE,
-                    session_key=f'private:{peer_user_id}',
-                    message_id=int(message.msg_id),
-                    sender_id=sender_id,
-                    sender_name=sender_name,
-                    sender_portrait=sender_portrait,
-                    msg_type=int(message.msg_type),
-                    text=message.text,
-                    timestamp=int(message.create_time or time.time()),
-                    is_read=False,
-                    payload={'raw': message.text},
-                    notify=notify,
-                    origin_msg=message
-                )
+
+                chat_message = message.to_normal_msg()
                 inserted = self.store.save_message(
                     peer_user_id,
                     peer_name,
@@ -357,6 +340,132 @@ class PrivateMessageService:
 
         if newly_received:
             self.on_messages(newly_received)
+
+
+class PrivateMessageManager:
+    """
+    管理当前账号的私信连接生命周期\n
+    即维护单个账号 PrivateMessageService 的生命周期
+    """
+
+    def __init__(self, on_messages):
+        self.on_messages = on_messages
+        self._service = None
+        self._account_uid = 0
+        self._generation = 0
+        self._lock = threading.RLock()
+        self._lifecycle_lock = threading.RLock()
+
+    def start(self, account):
+        if not account or not account.uid:
+            return False
+
+        with self._lifecycle_lock:
+            with self._lock:
+                if (
+                        self._service is not None
+                        and self._account_uid == account.uid
+                        and self._service.is_running()
+                ):
+                    return True
+                service, self._service = self._service, None
+                self._account_uid = 0
+                self._generation += 1
+                generation = self._generation
+            if service is not None:
+                if not self._stop_service(service, wait=True):
+                    with self._lock:
+                        self._service = service
+                    return False
+
+            service = PrivateMessageService(
+                account,
+                lambda messages: self._emit_if_active(
+                    account.uid,
+                    generation,
+                    messages,
+                ),
+            )
+            with self._lock:
+                self._account_uid = account.uid
+                self._service = service
+            service.start()
+        return True
+
+    def stop(self, account_uid=None, wait=True):
+        with self._lifecycle_lock:
+            with self._lock:
+                if (
+                        account_uid is not None
+                        and (
+                        self._service is None
+                        or int(account_uid) != self._service.account.uid
+                )
+                ):
+                    return
+                service, self._service = self._service, None
+                self._account_uid = 0
+                self._generation += 1
+            if service is not None:
+                if not self._stop_service(service, wait):
+                    with self._lock:
+                        self._service = service
+
+    @property
+    def is_running(self):
+        with self._lock:
+            return bool(
+                self._service is not None
+                and self._account_uid == self._service.account.uid
+                and self._service.is_running()
+            )
+
+    def get_unread_count(self, account):
+        if account is None:
+            return 0
+        with self._lock:
+            service = self._service
+            if service is None or self._account_uid != account.uid:
+                return 0
+            return service.store.total_unread()
+
+    def send_message(self, account, peer_user_id, content):
+        with self._lifecycle_lock:
+            if not self.start(account):
+                return _failed_future('当前账号的私信连接尚未建立')
+            with self._lock:
+                return self._service.send_message(peer_user_id, content)
+
+    def mark_read(self, account, peer_user_id):
+        with self._lifecycle_lock:
+            if self.start(account):
+                with self._lock:
+                    service = self._service
+                service.mark_read(peer_user_id)
+
+    def _stop_service(self, service, wait):
+        stopped = service.stop(wait=wait)
+        if wait and not stopped:
+            app_logger.log_WARN(
+                f'[private message] service for account {service.account.uid} '
+                'did not stop in time'
+            )
+        return stopped
+
+    def _emit_if_active(self, account_uid, generation, messages):
+        with self._lock:
+            active = (
+                    account_uid == self._account_uid
+                    and generation == self._generation
+            )
+        if active:
+            self.on_messages(messages)
+
+
+def _failed_future(message):
+    future = concurrent.futures.Future()
+    future.set_exception(RuntimeError(message))
+    return future
 
 
 def _forward_future(source_future, target_future):
