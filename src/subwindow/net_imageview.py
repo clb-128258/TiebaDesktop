@@ -3,15 +3,13 @@ import threading
 import time
 
 import requests
-from PyQt5.QtCore import pyqtSignal, QEvent, Qt, QMimeData, QUrl, QByteArray, QSize, QBuffer, QIODevice
+from PyQt5.QtCore import pyqtSignal, QEvent, Qt, QMimeData, QUrl, QByteArray, QSize, QBuffer, QIODevice, QFileInfo
 from PyQt5.QtGui import QPixmap, QIcon, QDrag, QImage, QTransform, QMovie
-from PyQt5.QtWidgets import QApplication, QAction, QFileDialog
+from PyQt5.QtWidgets import QApplication, QFileDialog, QFileIconProvider
 
 import publics.app_logger as logging
 from publics import request_mgr, profile_mgr
 from publics.base_ui_elements import top_toast_widget, base_ui
-
-from publics.base_ui_elements.base_ui import BaseQMenu
 
 import consts
 from ui import image_viewer
@@ -19,15 +17,20 @@ from ui import image_viewer
 
 class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
     """图片查看器窗口，支持旋转缩放图片，以及保存"""
-    updateImage = pyqtSignal(QPixmap)
+    updateImage = pyqtSignal(tuple)
     finishDownload = pyqtSignal(bool)
     gifLoaded = pyqtSignal(bytes)
     closed = pyqtSignal()
+
     start_pos = None
     isDraging = False
+
     originalImage = None
+
     downloadOk = False
     isResizing = False
+    is_image_first_resize = True
+
     isGif = False
     gif_container = None
 
@@ -44,12 +47,13 @@ class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
 
         self.setWindowIcon(QIcon('ui/tieba_logo_small.png'))
         self.label.setText('图片加载中...')
-        self.init_menu()
+        self.init_button_signals()
         self.init_top_toaster()
-        self.scrollArea.viewport().installEventFilter(self)  # 重写事件过滤器
-        self.frame.setStyleSheet(f'QFrame#frame{{background-color:transparent;}}')
 
-        self.updateImage.connect(self._resizeslot)
+        self.toolButton_9.installEventFilter(self)
+        self.scrollArea.viewport().installEventFilter(self)  # 重写事件过滤器
+
+        self.updateImage.connect(self._resize_slot)
         self.spinBox.valueChanged.connect(self.resize_image)
         self.finishDownload.connect(self.update_download_state)
         self.gifLoaded.connect(self.show_gif)
@@ -61,7 +65,112 @@ class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
             if event.modifiers() == Qt.KeyboardModifier.ControlModifier:
                 self.wheelEvent(event)  # 手动执行缩放事件
                 return True  # 让qt忽略事件
-        return super(NetworkImageViewer, self).eventFilter(source, event)  # 否则照常处理事件
+
+        # 鼠标事件
+        elif event.type() == QEvent.Type.MouseButtonPress and source is self.toolButton_9:
+            self.start_pos = event.pos()
+        elif event.type() == QEvent.Type.MouseMove and source is self.toolButton_9:
+            self.on_img_drag_mouseMoveEvent(event)
+
+        return super(NetworkImageViewer, self).eventFilter(source, event)  # 照常处理事件
+
+    def wheelEvent(self, event):
+        if event.modifiers() == Qt.KeyboardModifier.ControlModifier and self.downloadOk:
+            if event.angleDelta().y() > 0:
+                value = 10
+            else:
+                value = -10
+            self.spinBox.setValue(self.spinBox.value() + value)
+
+    def closeEvent(self, e):
+        self.save_geometry_config()
+        self.closed.emit()
+        e.accept()
+
+    def destroyEvent(self):
+        try:
+            self.show_movie.stop()
+            if self.gif_container:
+                self.gif_container.stop()
+                self.gif_buffer.close()
+                self.gif_byte_array.clear()
+            del self.originalImage
+            self.deleteLater()
+        except:
+            pass
+
+    def on_img_drag_mouseMoveEvent(self, a0):
+        if (a0.buttons()
+                and Qt.MouseButton.LeftButton
+                and self.downloadOk
+                and self.start_pos):
+            distance = (a0.pos() - self.start_pos).manhattanLength()
+
+            timestr = time.strftime("%Y%m%d_%H%M%S", time.localtime(time.time()))
+            temp_name = '{0}/{1}.{2}'.format(os.getenv('temp'),
+                                             f'PictureDownload_{timestr}',
+                                             'gif' if self.isGif else 'jpg')
+            if distance >= QApplication.startDragDistance():
+                self.isDraging = True
+                self.reset_title()
+
+                if self.isGif:
+                    if not self.gif_byte_array.isNull():
+                        with open(temp_name, 'wb') as file:
+                            file.write(self.gif_byte_array.data())
+                else:
+                    if not self.originalImage.isNull():
+                        self.originalImage.save(temp_name)
+
+                mime_data = QMimeData()
+                url = QUrl()
+                fileinfo = QFileInfo(temp_name)
+                provider = QFileIconProvider()
+
+                icon = provider.icon(fileinfo)
+                url.setUrl("file:///" + temp_name)
+                mime_data.setUrls((url,))
+                pixmap = icon.pixmap(35, 35)
+
+                drag = QDrag(self)
+                drag.setMimeData(mime_data)
+                drag.setPixmap(pixmap)
+                drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
+
+                if os.path.isfile(temp_name):
+                    os.remove(temp_name)
+
+                self.isDraging = False
+                self.reset_title()
+
+    def reset_theme(self):
+        super().reset_theme()
+        self.frame.setStyleSheet('QToolButton{icon-size: 24px; border-radius: 8px;}')
+
+        icon_color = profile_mgr.get_theme_policy_string()[1]
+        self.toolButton.setIcon(QIcon(f'ui/icon_{icon_color}/rotate_90_degrees_ccw.png'))
+        self.toolButton_2.setIcon(QIcon(f'ui/icon_{icon_color}/rotate_90_degrees_cw.png'))
+        self.toolButton_3.setIcon(QIcon(f'ui/icon_{icon_color}/fit_screen.png'))
+        self.toolButton_4.setIcon(QIcon(f'ui/icon_{icon_color}/flip_horizontal.png'))
+        self.toolButton_5.setIcon(QIcon(f'ui/icon_{icon_color}/flip.png'))
+        self.toolButton_6.setIcon(QIcon(f'ui/icon_{icon_color}/restart_alt.png'))
+        self.toolButton_8.setIcon(QIcon(f'ui/icon_{icon_color}/content_copy.png'))
+        self.toolButton_9.setIcon(QIcon(f'ui/icon_{icon_color}/save.png'))
+        self.toolButton_10.setIcon(QIcon(f'ui/icon_{icon_color}/aspect_ratio.png'))
+
+        self.set_gif_button_icon()
+
+    def set_gif_button_icon(self):
+        if not self.isGif:
+            return
+
+        icon_color = profile_mgr.get_theme_policy_string()[1]
+        if self.gif_container.state() == QMovie.MovieState.Paused:
+            self.toolButton_7.setToolTip('恢复 GIF 播放')
+            self.toolButton_7.setIcon(QIcon(f'ui/icon_{icon_color}/play_arrow.png'))
+        elif self.gif_container.state() == QMovie.MovieState.Running:
+            self.toolButton_7.setIcon(QIcon(f'ui/icon_{icon_color}/pause.png'))
+            self.toolButton_7.setToolTip('暂停 GIF 播放')
 
     def show_as_config(self):
         window_rect = profile_mgr.get_window_rects(type(self))
@@ -88,111 +197,20 @@ class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
         self.top_toaster = top_toast_widget.TopToaster()
         self.top_toaster.setCoverWidget(self)
 
-    def closeEvent(self, e):
-        self.save_geometry_config()
-        self.closed.emit()
-        e.accept()
+    def init_button_signals(self):
+        self.toolButton.clicked.connect(self.transform_image_left)
+        self.toolButton_2.clicked.connect(self.transform_image_right)
+        self.toolButton_3.clicked.connect(self.resize_as_window_size)
+        self.toolButton_10.clicked.connect(self.resize_as_origin_size)
 
-    def mousePressEvent(self, a0):
-        self.start_pos = a0.pos()
+        self.toolButton_4.clicked.connect(self.mirror_horizontally)
+        self.toolButton_5.clicked.connect(self.mirror_vertically)
 
-    def mouseMoveEvent(self, a0):
-        if a0.buttons() and Qt.MouseButton.LeftButton and self.downloadOk:
-            distance = (a0.pos() - self.start_pos).manhattanLength()
+        self.toolButton_7.clicked.connect(self.pause_play_gif)
+        self.toolButton_6.clicked.connect(self.reset_image)
 
-            timestr = time.strftime("%Y%m%d_%H%M%S", time.localtime(time.time()))
-            temp_name = '{0}/{1}.{2}'.format(os.getenv('temp'), f'PictureDownload_{timestr}',
-                                             'gif' if self.isGif else 'jpg')
-            if distance >= QApplication.startDragDistance():
-                self.isDraging = True
-                self.reset_title()
-                if self.isGif:
-                    if not self.gif_byte_array.isNull():
-                        with open(temp_name, 'wb') as file:
-                            file.write(self.gif_byte_array.data())
-                else:
-                    if not self.originalImage.isNull():
-                        self.originalImage.save(temp_name)
-                mime_data = QMimeData()
-                url = QUrl()
-                url.setUrl("file:///" + temp_name)
-                mime_data.setUrls((url,))
-
-                drag = QDrag(self)
-                drag.setMimeData(mime_data)
-                drag.setHotSpot(a0.pos())
-                drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.LinkAction, Qt.DropAction.CopyAction)
-                if os.path.isfile(temp_name):
-                    os.remove(temp_name)
-                self.isDraging = False
-                self.reset_title()
-
-    def destroyEvent(self):
-        try:
-            self.show_movie.stop()
-            if self.gif_container:
-                self.gif_container.stop()
-                self.gif_buffer.close()
-                self.gif_byte_array.clear()
-            del self.originalImage
-            self.deleteLater()
-        except:
-            pass
-
-    def init_menu(self):
-        menu = BaseQMenu(self)
-
-        self.action_pause_gif = QAction('暂停 GIF 播放', self)
-        self.action_pause_gif.triggered.connect(self.pause_play_gif)
-        menu.addAction(self.action_pause_gif)
-
-        menu.addSeparator()
-
-        transform_left = QAction('顺时针旋转 90 度', self)
-        transform_left.triggered.connect(self.transform_image_left)
-        menu.addAction(transform_left)
-
-        transform_right = QAction('逆时针旋转 90 度', self)
-        transform_right.triggered.connect(self.transform_image_right)
-        menu.addAction(transform_right)
-
-        menu.addSeparator()
-
-        self.mirror_horizontal = QAction('水平翻转', self)
-        self.mirror_horizontal.setCheckable(True)
-        self.mirror_horizontal.setChecked(self.is_horizontal_mirror)
-        self.mirror_horizontal.triggered.connect(self.mirror_horizontally)
-        menu.addAction(self.mirror_horizontal)
-
-        self.mirror_vertical = QAction('垂直翻转', self)
-        self.mirror_vertical.setCheckable(True)
-        self.mirror_vertical.setChecked(self.is_vertical_mirror)
-        self.mirror_vertical.triggered.connect(self.mirror_vertically)
-        menu.addAction(self.mirror_vertical)
-
-        menu.addSeparator()
-
-        reset_pixmap = QAction('复原图片', self)
-        reset_pixmap.triggered.connect(self.reset_image)
-        menu.addAction(reset_pixmap)
-
-        self.pushButton_2.setMenu(menu)
-
-        share_menu = BaseQMenu(self)
-
-        self.action_copyto = QAction('复制', self)
-        self.action_copyto.triggered.connect(
-            lambda: QApplication.clipboard().setPixmap(QPixmap.fromImage(self.originalImage)))
-        self.action_copyto.triggered.connect(
-            lambda: self.top_toaster.showToast(
-                top_toast_widget.ToastMessage('复制成功', icon_type=top_toast_widget.ToastIconType.SUCCESS)))
-        share_menu.addAction(self.action_copyto)
-
-        save = QAction('保存', self)
-        save.triggered.connect(self.save_file)
-        share_menu.addAction(save)
-
-        self.pushButton_4.setMenu(share_menu)
+        self.toolButton_8.clicked.connect(self.copy_image_to_clipboard)
+        self.toolButton_9.clicked.connect(self.save_file)
 
     def mirror_vertically(self):
         self.is_vertical_mirror = not self.is_vertical_mirror
@@ -209,6 +227,30 @@ class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
     def transform_image_right(self):
         self.round_angle += -90
         self.resize_image()
+
+    def get_image_percent_by_window_size(self) -> float:
+        if not self.originalImage:
+            return 1
+
+        is_wh_exchanged = int(self.round_angle / 90) % 2 != 0
+        if is_wh_exchanged:
+            # 用户翻转图片，导致实际显示的图片长宽与viewport相对来说相反
+            width_percent = self.scrollArea.height() / self.originalImage.width()
+            height_percent = self.scrollArea.width() / self.originalImage.height()
+        else:
+            width_percent = self.scrollArea.viewport().width() / self.originalImage.width()
+            height_percent = self.scrollArea.viewport().height() / self.originalImage.height()
+
+        final_percent = min(width_percent, height_percent) * self.devicePixelRatioF()
+
+        return final_percent
+
+    def resize_as_window_size(self):
+        final_percent = int(self.get_image_percent_by_window_size() * 100)
+        self.spinBox.setValue(final_percent)
+
+    def resize_as_origin_size(self):
+        self.spinBox.setValue(100)
 
     def reset_image(self):
         self.round_angle = 0
@@ -238,36 +280,28 @@ class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
         else:
             self.setWindowTitle('图片查看器')
 
-    def _resizeslot(self, pixmap):
-        self.label.setPixmap(pixmap)
+    def _resize_slot(self, data):
+        pixmap, rate = data[0], data[1]
 
-        self.mirror_horizontal.setChecked(self.is_horizontal_mirror)
-        self.mirror_vertical.setChecked(self.is_vertical_mirror)
+        self.label.setPixmap(pixmap)
+        if self.spinBox.value() != rate:
+            self.spinBox.blockSignals(True)
+            self.spinBox.setValue(rate)
+            self.spinBox.blockSignals(False)
+
+        self.toolButton_4.setChecked(self.is_horizontal_mirror)
+        self.toolButton_5.setChecked(self.is_vertical_mirror)
         self.reset_title()
 
-    def _resizedo(self, ruler):
+    def _resize_runner(self):
         self.isResizing = True
-        if self.originalImage is None:
-            image = QImage()
-            self.originalImage = image
 
-            success_flag = False
-            try:
-                response = requests.get(self.src, headers=request_mgr.header, verify=request_mgr.is_ssl_required(),
-                                        timeout=consts.HTTP_TIMEOUT)
-                if response.content:
-                    if response.headers['content-type'] == 'image/gif':
-                        self.isGif = True
-                        success_flag = True
-                        self.gifLoaded.emit(response.content)
-                    elif self.originalImage.loadFromData(response.content):
-                        success_flag = True
-            except Exception as e:
-                logging.log_exception(e)
-            finally:
-                self.finishDownload.emit(success_flag)
-
+        self.load_image_data()
         result_image = self.originalImage
+        ruler = (self.get_image_percent_by_window_size()
+                 if self.is_image_first_resize
+                 else self.spinBox.value() / 100)
+
         if not result_image.isNull():
             if self.round_angle != 0:
                 result_image = result_image.transformed(QTransform().rotate(self.round_angle))
@@ -279,29 +313,49 @@ class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
                     _ = nh
                     nh = nw
                     nw = _
-                result_image = result_image.scaled(nw, nh, Qt.AspectRatioMode.KeepAspectRatio,
+                result_image = result_image.scaled(nw, nh,
+                                                   Qt.AspectRatioMode.KeepAspectRatio,
                                                    Qt.TransformationMode.SmoothTransformation)
             result_image = result_image.mirrored(self.is_horizontal_mirror, self.is_vertical_mirror)
 
             pix = QPixmap.fromImage(result_image)
             pix.setDevicePixelRatio(self.devicePixelRatioF())
-            self.updateImage.emit(pix)
+            self.updateImage.emit((pix, round(ruler * 100)))
+
+            self.is_image_first_resize = False
+
         self.isResizing = False
 
     def resize_image(self):
         if not self.isResizing:
             if abs(self.round_angle) == 360:
                 self.round_angle = 0
-            thread = threading.Thread(target=self._resizedo, args=(self.spinBox.value() / 100,), daemon=True)
+
+            thread = threading.Thread(target=self._resize_runner, daemon=True)
             thread.start()
 
-    def wheelEvent(self, event):
-        if event.modifiers() == Qt.KeyboardModifier.ControlModifier and self.downloadOk:
-            if event.angleDelta().y() > 0:
-                value = 10
-            else:
-                value = -10
-            self.spinBox.setValue(self.spinBox.value() + value)
+    def load_image_data(self):
+        if self.originalImage is not None:
+            return
+
+        image = QImage()
+        self.originalImage = image
+
+        success_flag = False
+        try:
+            response = requests.get(self.src, headers=request_mgr.header, verify=request_mgr.is_ssl_required(),
+                                    timeout=consts.HTTP_TIMEOUT)
+            if response.content:
+                if response.headers['content-type'] == 'image/gif':
+                    self.isGif = True
+                    success_flag = True
+                    self.gifLoaded.emit(response.content)
+                elif self.originalImage.loadFromData(response.content):
+                    success_flag = True
+        except Exception as e:
+            logging.log_exception(e)
+        finally:
+            self.finishDownload.emit(success_flag)
 
     def save_file(self):
         file_type_text = 'GIF 动图文件 (*.gif)' if self.isGif else 'JPG 图片文件 (*.jpg;*.jpeg)'
@@ -327,6 +381,12 @@ class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
                 self.top_toaster.showToast(
                     top_toast_widget.ToastMessage('文件保存成功', icon_type=top_toast_widget.ToastIconType.SUCCESS))
 
+    def copy_image_to_clipboard(self):
+        QApplication.clipboard().setPixmap(QPixmap.fromImage(self.originalImage))
+
+        msg = top_toast_widget.ToastMessage('复制成功', icon_type=top_toast_widget.ToastIconType.SUCCESS)
+        self.top_toaster.showToast(msg)
+
     def update_download_state(self, f):
         self.show_movie.stop()
         if not f:
@@ -336,23 +396,23 @@ class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
                                                                      icon_type=top_toast_widget.ToastIconType.ERROR))
         else:
             self.downloadOk = True
-            self.pushButton_4.setEnabled(True)
-            self.pushButton_2.setEnabled(True)
-            self.spinBox.setEnabled(True)
+            self.frame.setEnabled(True)
 
             if self.isGif:
-                self.action_copyto.setEnabled(False)
+                self.toolButton_8.setEnabled(False)
             else:
-                self.action_pause_gif.setVisible(False)
+                self.toolButton_7.setVisible(False)
 
     def pause_play_gif(self):
-        if self.isGif:
-            if self.gif_container.state() == QMovie.MovieState.Paused:
-                self.gif_container.setPaused(False)
-                self.action_pause_gif.setText('暂停 GIF 播放')
-            elif self.gif_container.state() == QMovie.MovieState.Running:
-                self.gif_container.setPaused(True)
-                self.action_pause_gif.setText('恢复 GIF 播放')
+        if not self.isGif:
+            return
+
+        if self.gif_container.state() == QMovie.MovieState.Paused:
+            self.gif_container.setPaused(False)
+        elif self.gif_container.state() == QMovie.MovieState.Running:
+            self.gif_container.setPaused(True)
+
+        self.set_gif_button_icon()
 
     def show_gif(self, gif_bytes):
         def on_frame_changed():
@@ -361,10 +421,10 @@ class NetworkImageViewer(base_ui.WindowBaseQWidget, image_viewer.Ui_Form):
 
         def on_play_failed():
             self.downloadOk = False
-            self.pushButton_4.setEnabled(False)
-            self.pushButton_2.setEnabled(False)
-            self.spinBox.setEnabled(False)
+
+            self.frame.setEnabled(False)
             self.label.clear()
+
             self.top_toaster.showToast(top_toast_widget.ToastMessage('GIF 播放失败，图片数据可能已损坏',
                                                                      icon_type=top_toast_widget.ToastIconType.ERROR))
 
