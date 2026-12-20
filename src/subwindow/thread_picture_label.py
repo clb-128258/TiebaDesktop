@@ -45,6 +45,10 @@ class ThreadPictureLabel(QLabel):
 
         self.setFixedSize(self.width_n, self.height_n)
 
+    def reset_theme(self):
+        if self.opic_view:
+            self.opic_view.reset_theme()
+
     def on_destroy(self):
         self.image_loader.destroyImage()
         if self.opic_view:

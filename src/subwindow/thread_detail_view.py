@@ -238,7 +238,6 @@ class ThreadDetailView(base_ui.WindowBaseQWidget, tie_detail_view.Ui_Form):
         self.load_sub_threads_refreshly(last_post_id=last_post_id)
 
     def reset_theme(self):
-        from subwindow.thread_picture_label import ThreadPictureLabel
         super().reset_theme()
 
         flat_buttons = [self.pushButton, self.pushButton_4, self.pushButton_11, self.pushButton_13, self.pushButton_12,
@@ -250,8 +249,7 @@ class ThreadDetailView(base_ui.WindowBaseQWidget, tie_detail_view.Ui_Form):
             # 设置列表内容的样式
             for i in range(lw.count()):
                 widget = lw.itemWidget(lw.item(i))
-                if not isinstance(widget, ThreadPictureLabel):
-                    widget.reset_theme()
+                widget.reset_theme()
 
         for btn in flat_buttons:
             btn.setStyleSheet(f'QPushButton{{color: {font_color};}}')

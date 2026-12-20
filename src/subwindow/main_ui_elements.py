@@ -11,7 +11,7 @@ from typing import Callable
 import aiotieba
 
 from PyQt5.QtCore import (QPoint, pyqtSignal, QPropertyAnimation, QEasingCurve,
-                          QParallelAnimationGroup, QT_VERSION_STR, QT_VERSION, QTimer, Qt)
+                          QParallelAnimationGroup, QT_VERSION_STR, QT_VERSION, QTimer, Qt, QEvent)
 from PyQt5.QtGui import QIcon, QPixmap, QPixmapCache, QFont, QCloseEvent
 from PyQt5.QtWidgets import (QSystemTrayIcon, QAction, QWidgetAction,
                              QGraphicsOpacityEffect, QFileDialog, QInputDialog, QAbstractButton,
@@ -1020,6 +1020,8 @@ class MainWindow(BaseQMainWindow, mainwindow.Ui_MainWindow):
     is_account_first_load = True
     is_settings_window_using = False
 
+    start_drag_pos = None
+
     add_info = pyqtSignal(list)
     user_info_loaded = pyqtSignal()
 
@@ -1031,6 +1033,7 @@ class MainWindow(BaseQMainWindow, mainwindow.Ui_MainWindow):
         self.set_theme_qss(True)
         self.setWindowIcon(QIcon('ui/tieba_logo_small.png'))
         self.pushButton.setStyleSheet("QPushButton::menu-indicator{image:none;}")
+        self.frame.installEventFilter(self)
 
         self.notice_syncer = TiebaMsgSyncer()
         self.clipboard_syncer = ClipboardSyncer()
@@ -1066,6 +1069,31 @@ class MainWindow(BaseQMainWindow, mainwindow.Ui_MainWindow):
         self.free_current_session()
         self.account_manager.load_accounts_list_async()
         self.move_as_config()
+
+    def eventFilter(self, source, event: QEvent):
+        if source is self.frame and event.type() == QEvent.Type.MouseButtonPress:
+            self.start_drag_pos = event.pos()
+        elif (source is self.frame
+              and event.type() == QEvent.Type.MouseMove
+              and self.start_drag_pos
+              and event.buttons() & Qt.MouseButton.LeftButton):
+            if self.isMaximized():  # 最大化
+                self.showNormal()
+                self.move(self.frame.mapToGlobal(self.start_drag_pos) + self.start_drag_pos)  # 先移动到正确位置
+
+            move_pos = event.globalPos() - QPoint(self.start_drag_pos.x(), self.start_drag_pos.y() + 32)
+            self.move(move_pos)
+        elif source is self.frame and event.type() == QEvent.Type.MouseButtonRelease:
+            self.start_drag_pos = None
+            if 0 <= event.globalPos().y() <= 3:
+                self.showMaximized()
+        elif source is self.frame and event.type() == QEvent.Type.MouseButtonDblClick:
+            if self.isMaximized():
+                self.showNormal()
+            else:
+                self.showMaximized()
+
+        return super().eventFilter(source, event)
 
     def closeEvent(self, a0):
         close_action = get_dict_value_treely(profile_mgr.local_config,
