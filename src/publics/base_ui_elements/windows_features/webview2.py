@@ -4,9 +4,10 @@ Windows 平台上 WebView2 的实现
 # 先引入跨平台库
 import os
 import typing
+import platform
 
-from PyQt5.QtWidgets import QWidget, QLabel
-from PyQt5.QtGui import QIcon, QPixmap, QPixmapCache
+from PyQt5.QtWidgets import QWidget
+from PyQt5.QtGui import QIcon, QPixmap
 from PyQt5.QtCore import pyqtSignal, Qt
 
 from publics import app_logger, qt_image
@@ -14,15 +15,8 @@ from publics.base_ui_elements.common_webview import WebViewProfile
 
 # 判断一下是不是windows
 if os.name == 'nt':
-    try:
-        import clr
-    except Exception as e:
-        app_logger.log_WARN('failed to init .net CLR!')
-        app_logger.log_exception(e)
-        clr = None
+    import winreg
     from win32gui import SetParent, MoveWindow
-else:
-    app_logger.log_WARN('Your system is not Windows, so WebView2 can not work at this time')
 
 isload = False
 
@@ -39,7 +33,15 @@ def loadLibs():
     if not isload and os.name == 'nt':
         self_path = os.getcwd() + '\\binres'
         if not os.path.exists(self_path):
-            app_logger.log_WARN(f"WebView2 runtime not found at {self_path}.  Make sure the path is correct.")
+            app_logger.log_WARN(f"WebView2 runtime not found at {self_path}. Make sure the path is correct.")
+            return
+
+        # load clr
+        try:
+            import clr
+        except Exception as e:
+            app_logger.log_WARN('failed to init .net CLR!')
+            app_logger.log_exception(e)
             return
 
         clr.AddReference("System.Windows.Forms")
@@ -122,7 +124,9 @@ def isWebViewInstalled():
         bool: 如果已安装 WebView2，返回 True；否则返回 False。
     """
     if os.name == 'nt':
-        return bool(WebView2VersionScaner.get_ver_CoreWebView2Environment())
+        return (WebView2VersionScaner.check_environment()
+                if not isload
+                else bool(WebView2VersionScaner.get_ver_CoreWebView2Environment()))
     else:
         app_logger.log_WARN('Your system is not Windows, so WebView2 can not work at this time')
         return False
@@ -177,7 +181,10 @@ class WebView2VersionScaner:
     @classmethod
     def get_ver_CoreWebView2Environment(cls):
         """
-        获取用户电脑上已安装的 WebView2 环境版本。
+        获取用户电脑上已安装的 WebView2 环境版本
+
+        Notes:
+            内部通过 GetAvailableBrowserVersionString() 接口实现，由于调用 WebView2 内部接口，因此必须先 loadLibs()
 
         Returns:
             str: WebView2 的版本号。如果获取失败，返回空字符串。
@@ -189,6 +196,81 @@ class WebView2VersionScaner:
             app_logger.log_exception(e)
             return ''
 
+    @classmethod
+    def check_environment(cls):
+        """
+        通过检索注册表，检查用户电脑上的 .net CLR 与 WebView2 环境是否已正确配置
+
+        Returns:
+            bool: .net 与 webview2 是否均已经正确安装
+        """
+        return cls.__search_webview2_by_registiy()
+
+    __webview2_build_versions = [
+        {
+            'key': '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'description': 'Microsoft Edge WebView2 Runtime',
+        },  # runtime
+        {
+            'key': '{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}',
+            'description': 'Microsoft Edge WebView2 Beta',
+        },  # beta
+        {
+            'key': '{0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10}',
+            'description': 'Microsoft Edge WebView2 Developer',
+        },  # dev
+        {
+            'key': '{65C35B14-6C1D-4122-AC46-7148CC9D6497}',
+            'description': 'Microsoft Edge WebView2 Canary',
+        },  # canary
+    ]
+
+    @classmethod
+    def __is_new_version(cls, current_version: str, new_version: str) -> bool:
+        new_range = new_version.split('.')
+        cur_range = current_version.split('.')
+        for index, _ in enumerate(new_range):
+            if len(cur_range) > index:
+                return int(new_range[index]) >= int(cur_range[index])
+
+        return False
+
+    @classmethod
+    def __edge_build(cls, key_type, key, description=''):
+        try:
+            if platform.machine() == 'x86' or key_type == 'HKEY_CURRENT_USER':
+                path = rf'Microsoft\EdgeUpdate\Clients\{key}'
+            else:
+                path = rf'WOW6432Node\Microsoft\EdgeUpdate\Clients\{key}'
+
+            with winreg.OpenKey(getattr(winreg, key_type), rf'SOFTWARE\{path}') as windows_key:
+                build, _ = winreg.QueryValueEx(windows_key, 'pv')
+                return str(build)
+        except:
+            return '0'
+
+    @classmethod
+    def __search_webview2_by_registiy(cls):
+        net_key = None
+        try:
+            net_key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                                     r'SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full')
+            version, _ = winreg.QueryValueEx(net_key, 'Release')
+
+            if version < 394802:  # .NET 4.6.2
+                return False
+
+            for item in cls.__webview2_build_versions:
+                for key_type in ('HKEY_CURRENT_USER', 'HKEY_LOCAL_MACHINE'):
+                    build = cls.__edge_build(key_type, item['key'], item['description'])
+                    if cls.__is_new_version('86.0.622.0', build):  # Webview2 86.0.622.0
+                        return True
+
+        finally:
+            if net_key:
+                winreg.CloseKey(net_key)
+
+        return False
 
 
 class QWebView2View(QWidget):
@@ -744,7 +826,6 @@ class QWebView2View(QWidget):
     def __wait_task_give_callback(self, task, callback):
         CSharpConverter.waitCSharpAsyncFunction(task, callback)
 
-
     def __set_parent(self):
         if self.__webview is not None:
             def _set_parent():
@@ -918,7 +999,6 @@ class QWebView2View(QWidget):
     def __on_js_msg_received(self, _, args):
         message = args.TryGetWebMessageAsString()
         self.jsBridgeReceived.emit(message)
-
 
     def __on_webview_ready(self, webview_instance, args):
         if not args.IsSuccess:

@@ -69,10 +69,8 @@ def _select_backend():
         if mode == 'cef':
             return _load_cef(), 'windows/cef'
 
-        webview2 = None
         try:
             webview2 = _load_webview2()
-            webview2.loadLibs()
             if webview2.isWebViewInstalled():
                 return webview2, 'windows/webview2'
         except Exception as e:
@@ -87,13 +85,12 @@ def _select_backend():
             app_logger.log_WARN('probe cef failed')
             app_logger.log_exception(e)
 
-        if webview2 is not None:
-            return webview2, 'windows/webview2'
-        return _load_cef(), 'windows/cef'
+    elif os.name == 'posix':
+        if mode == 'webview2':
+            app_logger.log_WARN('webview2 is only available on windows, fallback to cef')
+        return _load_cef(), 'linux/cef'
 
-    if mode == 'webview2':
-        app_logger.log_WARN('webview2 is only available on windows, fallback to cef')
-    return _load_cef(), 'linux/cef'
+    return None, 'unknown'
 
 
 def prefer_x11() -> bool:
